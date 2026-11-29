@@ -2,16 +2,21 @@
 //! authorization code at the end of the PKCE sign-in (see ADR 0004).
 //!
 //! Rules enforced here:
-//! - bound to `127.0.0.1` on a port chosen by the OS, never `0.0.0.0`;
-//! - only `GET /` with a `Host` of `localhost:<port>` or `127.0.0.1:<port>`
-//!   is considered (protection against DNS rebinding);
+//! - bound to `127.0.0.1` on a port chosen by the OS, never `0.0.0.0`, and
+//!   to `[::1]` on the same port: the redirect URI says `localhost`, which a
+//!   browser may resolve to either address, so no other local process may
+//!   hold the IPv6 side and catch the code. When `[::1]` is taken, the whole
+//!   bind starts over on a new port; when IPv6 cannot be used at all, nobody
+//!   can listen there and IPv4 alone is enough;
+//! - only `GET /` with a `Host` of `localhost:<port>`, `127.0.0.1:<port>` or
+//!   `[::1]:<port>` is considered (protection against DNS rebinding);
 //! - a request whose `state` does not match is answered and ignored;
 //! - one connection gets a bounded time, so a slow client cannot stall it;
 //! - the first valid answer (code or error) ends the wait, with a deadline;
 //! - the page sent back is static and never echoes the request.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +30,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pause between two checks for a new connection.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Ports tried while `[::1]` is already taken on the port picked for IPv4.
+const BIND_ATTEMPTS: usize = 8;
 
 /// Longest OAuth error code relayed to the user.
 const MAX_ERROR_CODE_LEN: usize = 64;
@@ -66,27 +74,44 @@ pub enum LoopbackError {
 /// The listener, bound and waiting for the browser to come back.
 #[derive(Debug)]
 pub struct Listener {
-    listener: TcpListener,
+    v4: TcpListener,
+    /// `None` only when the IPv6 loopback cannot be used on this system.
+    v6: Option<TcpListener>,
     port: u16,
 }
 
 impl Listener {
-    /// Binds `127.0.0.1` on a port chosen by the OS.
+    /// Binds `127.0.0.1` on a port chosen by the OS, and `[::1]` on the
+    /// same port.
     ///
     /// # Errors
     ///
     /// Returns [`LoopbackError::Bind`] when no port can be opened.
     pub fn bind() -> Result<Self, LoopbackError> {
-        let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-        let listener = TcpListener::bind(addr).map_err(|e| LoopbackError::Bind(e.kind()))?;
-        let port = listener
-            .local_addr()
-            .map_err(|e| LoopbackError::Bind(e.kind()))?
-            .port();
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| LoopbackError::Bind(e.kind()))?;
-        Ok(Self { listener, port })
+        let bind_err = |e: std::io::Error| LoopbackError::Bind(e.kind());
+        for _ in 0..BIND_ATTEMPTS {
+            let v4 =
+                TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).map_err(bind_err)?;
+            let port = v4.local_addr().map_err(bind_err)?.port();
+            let v6 = match TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)) {
+                Ok(v6) => Some(v6),
+                // Someone holds [::1] on this port: try another port.
+                Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
+                // [::1] cannot be listened on at all (IPv6 disabled), so no
+                // one else can either; the browser falls back to 127.0.0.1.
+                Err(_) => None,
+            };
+            v4.set_nonblocking(true).map_err(bind_err)?;
+            if let Some(v6) = &v6 {
+                v6.set_nonblocking(true).map_err(bind_err)?;
+            }
+            return Ok(Self { v4, v6, port });
+        }
+        Err(LoopbackError::Bind(ErrorKind::AddrInUse))
+    }
+
+    fn sockets(&self) -> impl Iterator<Item = &TcpListener> {
+        std::iter::once(&self.v4).chain(self.v6.as_ref())
     }
 
     /// The port the listener is bound to.
@@ -117,23 +142,28 @@ impl Listener {
     ) -> Result<AuthorizationCode, LoopbackError> {
         let deadline = Instant::now() + timeout;
         loop {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    if Instant::now() >= deadline {
-                        return Err(LoopbackError::Timeout);
+            let mut idle = true;
+            for socket in self.sockets() {
+                match socket.accept() {
+                    Ok((stream, _)) => {
+                        idle = false;
+                        if Instant::now() >= deadline {
+                            return Err(LoopbackError::Timeout);
+                        }
+                        if let Some(result) = self.handle(stream, expected_state, deadline) {
+                            return result;
+                        }
                     }
-                    if let Some(result) = self.handle(stream, expected_state, deadline) {
-                        return result;
-                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => idle = false,
+                    Err(e) => return Err(LoopbackError::Io(e.kind())),
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        return Err(LoopbackError::Timeout);
-                    }
-                    thread::sleep(POLL_INTERVAL);
+            }
+            if idle {
+                if Instant::now() >= deadline {
+                    return Err(LoopbackError::Timeout);
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(LoopbackError::Io(e.kind())),
+                thread::sleep(POLL_INTERVAL);
             }
         }
     }
@@ -277,8 +307,8 @@ fn evaluate(raw: &[u8], port: u16, expected_state: &str) -> Outcome {
     }
 }
 
-/// Accepts exactly one `Host` header equal to `localhost:<port>` or
-/// `127.0.0.1:<port>` (case-insensitive name and host).
+/// Accepts exactly one `Host` header equal to `localhost:<port>`,
+/// `127.0.0.1:<port>` or `[::1]:<port>` (case-insensitive name and host).
 fn host_is_allowed<'a>(headers: impl Iterator<Item = &'a str>, port: u16) -> bool {
     let mut hosts = headers.filter_map(|line| {
         let (name, value) = line.split_once(':')?;
@@ -290,7 +320,9 @@ fn host_is_allowed<'a>(headers: impl Iterator<Item = &'a str>, port: u16) -> boo
         return false;
     };
     let host = host.to_ascii_lowercase();
-    host == format!("localhost:{port}") || host == format!("127.0.0.1:{port}")
+    host == format!("localhost:{port}")
+        || host == format!("127.0.0.1:{port}")
+        || host == format!("[::1]:{port}")
 }
 
 /// Splits and decodes a query string. Returns `None` when a value is badly
@@ -390,6 +422,12 @@ mod tests {
     }
 
     #[test]
+    fn accepts_ipv6_loopback_host() {
+        let out = eval("/?state=s7aTe-xyz&code=abc", "[::1]:51234");
+        assert_eq!(out, Outcome::Code("abc".to_owned()));
+    }
+
+    #[test]
     fn ignores_mismatched_state() {
         let out = eval("/?code=abc&state=other", "localhost:51234");
         assert_eq!(out, Outcome::Ignore("400 Bad Request"));
@@ -404,6 +442,9 @@ mod tests {
             "localhost:1",
             "localhost",
             "127.0.0.2:51234",
+            "[::2]:51234",
+            "[::1]:1",
+            "::1:51234",
         ] {
             let out = eval("/?code=abc&state=s7aTe-xyz", host);
             assert_eq!(out, Outcome::Ignore("400 Bad Request"), "{host}");
@@ -474,10 +515,49 @@ mod tests {
             listener.redirect_uri(),
             format!("http://localhost:{}", listener.port())
         );
-        assert_eq!(
-            listener.listener.local_addr().unwrap().ip(),
-            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
-        );
+        let v4 = listener.v4.local_addr().unwrap();
+        assert_eq!(v4.ip(), std::net::IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(v4.port(), listener.port());
+        if let Some(v6) = &listener.v6 {
+            let v6 = v6.local_addr().unwrap();
+            assert_eq!(v6.ip(), std::net::IpAddr::V6(Ipv6Addr::LOCALHOST));
+            assert_eq!(v6.port(), listener.port());
+        }
+    }
+
+    #[test]
+    fn ipv6_side_cannot_be_taken_by_another_process() {
+        let listener = Listener::bind().unwrap();
+        if listener.v6.is_none() {
+            return; // no IPv6 loopback on this machine
+        }
+        let port = listener.port();
+        assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_err());
+        assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+
+    #[test]
+    fn end_to_end_over_ipv6_loopback() {
+        let listener = Listener::bind().unwrap();
+        if listener.v6.is_none() {
+            return; // no IPv6 loopback on this machine
+        }
+        let port = listener.port();
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect((Ipv6Addr::LOCALHOST, port)).unwrap();
+            let req = format!(
+                "GET /?code=v6-code&state=s7aTe-xyz HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200"));
+        });
+        let code = listener
+            .wait_for_code(STATE, Duration::from_secs(10))
+            .unwrap();
+        client.join().unwrap();
+        assert_eq!(code.secret(), "v6-code");
     }
 
     #[test]
