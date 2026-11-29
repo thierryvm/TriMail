@@ -1,7 +1,7 @@
 # ADR 0005 — Stockage des jetons dans le trousseau du système
 
 - **Date** : 29 novembre 2026
-- **Statut** : proposée
+- **Statut** : acceptée
 
 ## Contexte
 
@@ -31,11 +31,15 @@ Option 3.
 - Service `trimail`, une entrée par compte, **clé = `oid` ou `sub` du jeton
   d'identité**, jamais l'adresse e-mail (qui peut changer et ne doit pas
   apparaître dans le trousseau en clair).
-- Backends activés explicitement : `apple-native`, `windows-native`,
-  `sync-secret-service` et `crypto-rust`. Au démarrage, TriMail refuse de
-  continuer si le backend factice (`mock`) est actif. À revérifier lors du choix
-  de version : la série 4.x de `keyring` a séparé les backends en crates
-  distinctes.
+- **Version retenue : `keyring` 4.2** (accord de Thierry du 29 novembre 2026).
+  Chaque système utilise son trousseau natif (Gestionnaire d'identification
+  Windows, Trousseau macOS, Secret Service sous Linux). Si aucun trousseau n'est
+  disponible, TriMail s'arrête avec une erreur claire, sans repli sur un fichier.
+- Le jeton est écrit en **octets UTF-8 bruts** (`set_secret`), pas avec
+  `set_password` : sous Windows, `set_password` encode en UTF-16 et divise par
+  deux la place disponible. Un jeton trop long donne une erreur `TooLong`
+  explicite. Vérifié le 29 novembre 2026 : un vrai refresh token de compte
+  personnel tient dans le Gestionnaire d'identification Windows.
 - Le code passe par un trait `TokenStore`. L'implémentation factice n'existe que
   sous `cfg(test)` : impossible de la livrer par erreur.
 - Les types qui portent un jeton n'utilisent **jamais** `derive(Debug)` : ils
@@ -55,7 +59,6 @@ Option 3.
   y est généralement verrouillé ou absent.
 - La CI ne touche jamais au trousseau : les tests utilisent l'implémentation
   factice de `TokenStore`.
-- Dépendance `keyring` à valider par Thierry (voir ADR 0001).
 - Risque résiduel : tout processus lancé sous la session de Thierry peut lire
   l'entrée du trousseau. Révoquer l'application côté Microsoft reste la parade
   en cas de doute.

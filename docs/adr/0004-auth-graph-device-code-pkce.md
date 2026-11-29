@@ -1,7 +1,7 @@
 # ADR 0004 — Authentification Microsoft Graph : client public, PKCE loopback et device code
 
 - **Date** : 29 novembre 2026
-- **Statut** : proposée
+- **Statut** : acceptée
 
 ## Contexte
 
