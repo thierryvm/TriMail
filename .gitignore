@@ -1,0 +1,23 @@
+# Build
+target/
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+*.local.md
+
+# Mail exports and local data (personal data, never in git)
+data/
+*.eml
+*.msg
+*.mbox
+*.pst
+
+# Tooling
+*.log
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
