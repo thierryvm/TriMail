@@ -1,0 +1,18 @@
+[package]
+name = "trimail"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Personal Hotmail/Outlook.com mailbox sorter built on Microsoft Graph"
+license-file = "LICENSE"
+publish = false
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
