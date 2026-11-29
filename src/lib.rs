@@ -12,15 +12,25 @@ pub const CLIENT_ID_ENV: &str = "TRIMAIL_CLIENT_ID";
 /// Authority for personal Microsoft accounts (Hotmail, Outlook.com, Live).
 pub const AUTHORITY: &str = "https://login.microsoftonline.com/consumers";
 
-/// Delegated Microsoft Graph scopes requested by the app.
+/// Delegated scopes requested at first sign-in.
 ///
-/// Kept to the minimum the product needs: read/write mail and folders,
-/// read/write inbox rules and settings, and a refresh token.
+/// Kept to the minimum the product needs today: `openid` to get a stable
+/// account identifier (`oid`/`sub`, never the e-mail address), a refresh
+/// token, and read/write access to mail and folders.
+///
+/// Inbox rules need [`RULES_SCOPE`], which is requested later through
+/// incremental consent, only once rule management exists (see ADR 0004).
 pub const SCOPES: [&str; 3] = [
-    "https://graph.microsoft.com/Mail.ReadWrite",
-    "https://graph.microsoft.com/MailboxSettings.ReadWrite",
+    "openid",
     "offline_access",
+    "https://graph.microsoft.com/Mail.ReadWrite",
 ];
+
+/// Scope needed to manage inbox rules, requested only when rules are used.
+///
+/// It is not part of [`SCOPES`]: a token that can create rules can also set
+/// up a forwarding rule, which outlives the token itself.
+pub const RULES_SCOPE: &str = "https://graph.microsoft.com/MailboxSettings.ReadWrite";
 
 /// Scopes joined with spaces, as the OAuth 2.0 `scope` parameter expects.
 #[must_use]
@@ -100,9 +110,13 @@ mod tests {
     fn scope_param_joins_with_spaces() {
         assert_eq!(
             scope_param(),
-            "https://graph.microsoft.com/Mail.ReadWrite \
-             https://graph.microsoft.com/MailboxSettings.ReadWrite offline_access"
+            "openid offline_access https://graph.microsoft.com/Mail.ReadWrite"
         );
+    }
+
+    #[test]
+    fn rules_scope_is_not_requested_up_front() {
+        assert!(!SCOPES.contains(&RULES_SCOPE));
     }
 
     #[test]

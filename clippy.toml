@@ -1,0 +1,4 @@
+# The crate denies unwrap/expect/panic; tests may still use them.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
