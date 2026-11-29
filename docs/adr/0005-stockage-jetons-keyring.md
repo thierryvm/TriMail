@@ -1,4 +1,4 @@
-# ADR 0003 — Stockage des jetons dans le trousseau du système
+# ADR 0005 — Stockage des jetons dans le trousseau du système
 
 - **Date** : 29 novembre 2026
 - **Statut** : proposée

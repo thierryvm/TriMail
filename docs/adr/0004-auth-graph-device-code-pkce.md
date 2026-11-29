@@ -1,4 +1,4 @@
-# ADR 0002 — Authentification Microsoft Graph : client public, device code et PKCE
+# ADR 0004 — Authentification Microsoft Graph : client public, device code et PKCE
 
 - **Date** : 29 novembre 2026
 - **Statut** : proposée
@@ -40,4 +40,4 @@ robuste), PKCE loopback ensuite comme confort.
 - Les actions destructives (suppression définitive, vidage, règle de transfert)
   passent d'abord par `--dry-run` : un jeton `Mail.ReadWrite` peut tout faire.
 - Risque résiduel : qui a accès à la session ouverte de Thierry peut utiliser le
-  jeton du trousseau. C'est le niveau de protection du système (voir ADR 0003).
+  jeton du trousseau. C'est le niveau de protection du système (voir ADR 0005).
