@@ -155,6 +155,9 @@ pub enum AuthError {
     /// The device code verification address is not a Microsoft address.
     #[error("l'adresse de validation reçue n'est pas une adresse Microsoft ; connexion annulée")]
     UntrustedVerificationUri,
+    /// The device code has an unexpected shape; it is not shown.
+    #[error("le code de connexion reçu a un format inattendu ; connexion annulée")]
+    InvalidUserCode,
 }
 
 fn code_suffix(aadsts: &Option<u32>) -> String {
@@ -265,6 +268,19 @@ fn aadsts_code(description: &str) -> Option<u32> {
         .take(9)
         .collect();
     digits.parse().ok()
+}
+
+/// Longest device code shown to the user.
+const MAX_USER_CODE_LEN: usize = 32;
+
+/// The device code is printed to the terminal, so only short codes made of
+/// upper-case ASCII letters, digits and dashes are shown (no escape sequences).
+fn is_valid_user_code(code: &str) -> bool {
+    !code.is_empty()
+        && code.len() <= MAX_USER_CODE_LEN
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn is_trusted_verification_url(url: &Url) -> bool {
@@ -382,7 +398,11 @@ pub async fn login_device_code(
     if !is_trusted_verification_url(verification) {
         return Err(AuthError::UntrustedVerificationUri);
     }
-    on_code(verification.as_str(), details.user_code().secret());
+    let user_code = details.user_code().secret();
+    if !is_valid_user_code(user_code) {
+        return Err(AuthError::InvalidUserCode);
+    }
+    on_code(verification.as_str(), user_code);
     let timeout = details.expires_in().min(DEVICE_CODE_MAX_WAIT);
     let resp = client
         .exchange_device_access_token(&details)
@@ -517,5 +537,24 @@ mod tests {
     fn open_browser_rejects_non_https() {
         assert!(!open_browser("http://example.com"));
         assert!(!open_browser("file:///etc/passwd"));
+    }
+
+    #[test]
+    fn user_code_shape_is_checked() {
+        for good in ["ABCD1234", "A1B2-C3D4", "X"] {
+            assert!(is_valid_user_code(good), "{good}");
+        }
+        let too_long = "A".repeat(MAX_USER_CODE_LEN + 1);
+        for bad in [
+            "",
+            "abcd",
+            "AB CD",
+            "AB\u{1b}[2J",
+            "ABC\n",
+            "ÀBC",
+            &too_long,
+        ] {
+            assert!(!is_valid_user_code(bad), "{bad:?}");
+        }
     }
 }

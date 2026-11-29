@@ -76,16 +76,40 @@ struct AccountsFile {
 /// # Errors
 ///
 /// Returns [`AccountsError::InvalidLabel`] for an empty or too long label,
-/// or one with control characters.
+/// or one with control or invisible formatting characters.
 pub fn validate_label(raw: Option<&str>) -> Result<String, AccountsError> {
     let label = raw.map_or(DEFAULT_LABEL, str::trim);
     if label.is_empty()
         || label.chars().count() > MAX_LABEL_CHARS
-        || label.chars().any(char::is_control)
+        || label.chars().any(|c| c.is_control() || is_format_char(c))
     {
         return Err(AccountsError::InvalidLabel);
     }
     Ok(label.to_owned())
+}
+
+/// Invisible formatting characters (Unicode category Cf) that can reorder or
+/// hide text in a terminal: bidi controls, zero-width marks, BOM, tags.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// The account list file and the operations on it.
@@ -269,6 +293,23 @@ mod tests {
             assert!(validate_label(Some(bad)).is_err(), "{bad:?}");
         }
         assert!(validate_label(Some(&"é".repeat(64))).is_ok());
+    }
+
+    #[test]
+    fn label_rejects_bidi_and_invisible_characters() {
+        for bad in [
+            "perso\u{202E}gpj",
+            "a\u{200B}b",
+            "a\u{200E}",
+            "\u{2066}x\u{2069}",
+            "\u{061C}x",
+            "\u{FEFF}perso",
+            "a\u{00AD}b",
+            "a\u{E0041}",
+        ] {
+            assert!(validate_label(Some(bad)).is_err(), "{bad:?}");
+        }
+        assert!(validate_label(Some("Boîte perso – 2026")).is_ok());
     }
 
     #[test]

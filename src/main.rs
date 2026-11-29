@@ -175,18 +175,44 @@ async fn login(
         })
         .await?
     };
-    store.save(&tokens.account_id, &tokens.refresh_token)?;
+    save_account(
+        store,
+        list,
+        &tokens.account_id,
+        &tokens.refresh_token,
+        &label,
+    )?;
+    println!("Compte « {label} » connecté.");
+    Ok(())
+}
+
+/// Stores the refresh token, then records the account in the list.
+///
+/// If the list cannot be written, the keyring is put back as it was: the
+/// previous token is restored on a re-login, and a first login leaves no
+/// orphan token behind an account the list does not know.
+fn save_account(
+    store: &impl TokenStore,
+    list: &AccountList,
+    account_id: &str,
+    refresh_token: &str,
+    label: &str,
+) -> Result<(), CliError> {
+    let previous = store.load(account_id)?;
+    store.save(account_id, refresh_token)?;
     let saved = list.upsert(Account {
         provider: PROVIDER_GRAPH.to_owned(),
-        id: tokens.account_id.clone(),
-        label: label.clone(),
+        id: account_id.to_owned(),
+        label: label.to_owned(),
     });
     if let Err(err) = saved {
-        // Do not leave an orphan token behind an account the list does not know.
-        let _ = store.delete(&tokens.account_id);
+        // Best effort: the list error is the one worth reporting.
+        let _ = match previous {
+            Some(token) => store.save(account_id, &token),
+            None => store.delete(account_id),
+        };
         return Err(err.into());
     }
-    println!("Compte « {label} » connecté.");
     Ok(())
 }
 
@@ -353,6 +379,70 @@ mod tests {
         let counts: FolderCounts = serde_json::from_slice(body).unwrap();
         assert_eq!(counts.total_item_count, 42);
         assert_eq!(counts.unread_item_count, 3);
+    }
+
+    /// In-memory token store (the library's fake is test-only there).
+    #[derive(Default)]
+    struct MemoryStore(std::cell::RefCell<std::collections::HashMap<String, String>>);
+
+    impl TokenStore for MemoryStore {
+        fn save(&self, account_id: &str, refresh_token: &str) -> Result<(), StoreError> {
+            self.0
+                .borrow_mut()
+                .insert(account_id.to_owned(), refresh_token.to_owned());
+            Ok(())
+        }
+
+        fn load(&self, account_id: &str) -> Result<Option<String>, StoreError> {
+            Ok(self.0.borrow().get(account_id).cloned())
+        }
+
+        fn delete(&self, account_id: &str) -> Result<(), StoreError> {
+            self.0.borrow_mut().remove(account_id);
+            Ok(())
+        }
+    }
+
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .join("trimail-main-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A list that can never be written: its parent "directory" is a file.
+    fn broken_list(name: &str) -> AccountList {
+        let blocker = test_dir(name).join("not-a-dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        AccountList::at(blocker.join("accounts.json"))
+    }
+
+    #[test]
+    fn failed_relogin_keeps_previous_token() {
+        let store = MemoryStore::default();
+        store.save("a1", "old-rt").unwrap();
+        let list = broken_list("relogin");
+        assert!(save_account(&store, &list, "a1", "new-rt", "Perso").is_err());
+        assert_eq!(store.load("a1").unwrap().as_deref(), Some("old-rt"));
+    }
+
+    #[test]
+    fn failed_first_login_leaves_no_token() {
+        let store = MemoryStore::default();
+        let list = broken_list("first");
+        assert!(save_account(&store, &list, "a1", "rt", "Perso").is_err());
+        assert_eq!(store.load("a1").unwrap(), None);
+    }
+
+    #[test]
+    fn successful_login_saves_token_and_account() {
+        let store = MemoryStore::default();
+        let list = AccountList::at(test_dir("ok").join("accounts.json"));
+        save_account(&store, &list, "a1", "rt", "Perso").unwrap();
+        assert_eq!(store.load("a1").unwrap().as_deref(), Some("rt"));
+        assert_eq!(list.load().unwrap(), vec![account("a1", "Perso")]);
     }
 
     #[test]
