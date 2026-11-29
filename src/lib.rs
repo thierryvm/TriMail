@@ -1,10 +1,16 @@
 //! TriMail core library.
 //!
-//! Nothing here talks to the network yet: this module only holds the
-//! Microsoft identity settings the app will use and the validation of the
-//! client ID supplied by the user.
+//! This root module holds the Microsoft identity settings and the validation
+//! of the client ID. Sign-in lives in [`auth`] and [`loopback`], token
+//! storage in [`store`], the account list in [`accounts`].
 
 use std::fmt;
+
+pub mod accounts;
+pub mod auth;
+pub mod jwt;
+pub mod loopback;
+pub mod store;
 
 /// Environment variable that holds the Entra application (client) ID.
 pub const CLIENT_ID_ENV: &str = "TRIMAIL_CLIENT_ID";
