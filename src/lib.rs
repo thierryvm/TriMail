@@ -2,15 +2,21 @@
 //!
 //! This root module holds the Microsoft identity settings and the validation
 //! of the client ID. Sign-in lives in [`auth`] and [`loopback`], token
-//! storage in [`store`], the account list in [`accounts`].
+//! storage in [`store`], the account list in [`accounts`]. The local cache
+//! lives in [`cache`], Graph delta sync in [`delta`], the action queue in
+//! [`queue`] and the throttling policy in [`throttle`].
 
 use std::fmt;
 
 pub mod accounts;
 pub mod auth;
+pub mod cache;
+pub mod delta;
 pub mod jwt;
 pub mod loopback;
+pub mod queue;
 pub mod store;
+pub mod throttle;
 
 /// Environment variable that holds the Entra application (client) ID.
 pub const CLIENT_ID_ENV: &str = "TRIMAIL_CLIENT_ID";
