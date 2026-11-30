@@ -5,9 +5,12 @@
 //! - bound to `127.0.0.1` on a port chosen by the OS, never `0.0.0.0`, and
 //!   to `[::1]` on the same port: the redirect URI says `localhost`, which a
 //!   browser may resolve to either address, so no other local process may
-//!   hold the IPv6 side and catch the code. When `[::1]` is taken, the whole
-//!   bind starts over on a new port; when IPv6 cannot be used at all, nobody
-//!   can listen there and IPv4 alone is enough;
+//!   hold the IPv6 side and catch the code. Whether IPv6 is usable is probed
+//!   once, on a port of its own; when it is, any failure to bind `[::1]` on
+//!   the chosen port (taken, or denied because another process holds the
+//!   wildcard `[::]` there) starts the whole bind over on a new port, and
+//!   gives up after a few tries. Only when the IPv6 loopback cannot be used
+//!   at all does IPv4 alone suffice, since nobody can listen there either;
 //! - only `GET /` with a `Host` of `localhost:<port>`, `127.0.0.1:<port>` or
 //!   `[::1]:<port>` is considered (protection against DNS rebinding);
 //! - a request whose `state` does not match is answered and ignored;
@@ -31,7 +34,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause between two checks for a new connection.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Ports tried while `[::1]` is already taken on the port picked for IPv4.
+/// Ports tried while `[::1]` cannot be bound on the port picked for IPv4.
 const BIND_ATTEMPTS: usize = 8;
 
 /// Longest OAuth error code relayed to the user.
@@ -71,6 +74,10 @@ pub enum LoopbackError {
     Denied(String),
 }
 
+fn bind_err(e: std::io::Error) -> LoopbackError {
+    LoopbackError::Bind(e.kind())
+}
+
 /// The listener, bound and waiting for the browser to come back.
 #[derive(Debug)]
 pub struct Listener {
@@ -88,26 +95,47 @@ impl Listener {
     ///
     /// Returns [`LoopbackError::Bind`] when no port can be opened.
     pub fn bind() -> Result<Self, LoopbackError> {
-        let bind_err = |e: std::io::Error| LoopbackError::Bind(e.kind());
+        // Decided once, on a port of its own: an error on a specific port
+        // must never be read as "no IPv6 here", or a process squatting the
+        // wildcard `[::]` on that port would receive the redirect.
+        let ipv6_usable =
+            TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)).is_ok();
         for _ in 0..BIND_ATTEMPTS {
             let v4 =
                 TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).map_err(bind_err)?;
             let port = v4.local_addr().map_err(bind_err)?.port();
-            let v6 = match TcpListener::bind(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)) {
-                Ok(v6) => Some(v6),
-                // Someone holds [::1] on this port: try another port.
-                Err(e) if e.kind() == ErrorKind::AddrInUse => continue,
-                // [::1] cannot be listened on at all (IPv6 disabled), so no
-                // one else can either; the browser falls back to 127.0.0.1.
-                Err(_) => None,
-            };
-            v4.set_nonblocking(true).map_err(bind_err)?;
-            if let Some(v6) = &v6 {
-                v6.set_nonblocking(true).map_err(bind_err)?;
+            if let Some(listener) = Self::complete(v4, port, ipv6_usable, TcpListener::bind)? {
+                return Ok(listener);
             }
-            return Ok(Self { v4, v6, port });
         }
         Err(LoopbackError::Bind(ErrorKind::AddrInUse))
+    }
+
+    /// Adds `[::1]` on `port` to an IPv4 listener already bound there.
+    /// `Ok(None)` means this port cannot be used safely: try another one.
+    fn complete(
+        v4: TcpListener,
+        port: u16,
+        ipv6_usable: bool,
+        bind_v6: impl FnOnce(SocketAddrV6) -> std::io::Result<TcpListener>,
+    ) -> Result<Option<Self>, LoopbackError> {
+        let v6 = if ipv6_usable {
+            match bind_v6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, port, 0, 0)) {
+                Ok(v6) => Some(v6),
+                // Taken, or denied (Windows WSAEACCES when another process
+                // holds `[::]` on this port): fail closed for this port.
+                Err(_) => return Ok(None),
+            }
+        } else {
+            // The IPv6 loopback cannot be used at all, so no one else can
+            // listen there either; the browser falls back to 127.0.0.1.
+            None
+        };
+        v4.set_nonblocking(true).map_err(bind_err)?;
+        if let Some(v6) = &v6 {
+            v6.set_nonblocking(true).map_err(bind_err)?;
+        }
+        Ok(Some(Self { v4, v6, port }))
     }
 
     fn sockets(&self) -> impl Iterator<Item = &TcpListener> {
@@ -155,7 +183,18 @@ impl Listener {
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
-                    Err(e) if e.kind() == ErrorKind::Interrupted => idle = false,
+                    // A peer that reset before being accepted (browser
+                    // preconnect, stray RST) must not end the wait.
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::Interrupted
+                                | ErrorKind::ConnectionReset
+                                | ErrorKind::ConnectionAborted
+                        ) =>
+                    {
+                        idle = false;
+                    }
                     Err(e) => return Err(LoopbackError::Io(e.kind())),
                 }
             }
@@ -181,12 +220,17 @@ impl Listener {
     ) -> Option<Result<AuthorizationCode, LoopbackError>> {
         let conn_deadline = deadline.min(Instant::now() + IO_TIMEOUT);
         // A connection that misbehaves is dropped; it must not end the wait.
-        if stream.set_nonblocking(false).is_err()
-            || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
-        {
+        if stream.set_nonblocking(false).is_err() {
             return None;
         }
         let raw = read_request(&mut stream, conn_deadline)?;
+        // The answer must not outlive the connection's own deadline either.
+        let write_budget = conn_deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(1));
+        if stream.set_write_timeout(Some(write_budget)).is_err() {
+            return None;
+        }
         match evaluate(&raw, self.port, expected_state) {
             Outcome::Ignore(status) => {
                 respond(&mut stream, status, PAGE_FAILURE);
@@ -534,6 +578,36 @@ mod tests {
         let port = listener.port();
         assert!(TcpListener::bind((Ipv6Addr::LOCALHOST, port)).is_err());
         assert!(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+
+    #[test]
+    fn port_is_dropped_when_ipv6_loopback_bind_fails_for_any_reason() {
+        // Windows answers WSAEACCES (PermissionDenied), not AddrInUse, when
+        // another process holds `[::]` on the port with SO_EXCLUSIVEADDRUSE
+        // or under another account. Neither error may leave IPv4 alone.
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::AddrInUse,
+            ErrorKind::AddrNotAvailable,
+        ] {
+            let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = v4.local_addr().unwrap().port();
+            let out = Listener::complete(v4, port, true, |_| Err(kind.into())).unwrap();
+            assert!(
+                out.is_none(),
+                "{kind:?} must not give an IPv4-only listener"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv4_alone_only_when_ipv6_loopback_is_unusable() {
+        let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let out = Listener::complete(v4, port, false, |_| panic!("must not bind [::1]"));
+        let listener = out.unwrap().unwrap();
+        assert!(listener.v6.is_none());
+        assert_eq!(listener.port(), port);
     }
 
     #[test]
