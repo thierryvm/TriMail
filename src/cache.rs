@@ -8,13 +8,17 @@
 //! tests; a SQLite implementation comes once its crate is approved.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use thiserror::Error;
 
 use crate::queue::{Action, QueuedAction};
 
 /// Metadata of one message. No body, no attachment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` hides the sender and the subject so that a stray `{:?}` in a
+/// log never writes mail content.
+#[derive(Clone, PartialEq, Eq)]
 pub struct MessageMeta {
     /// Graph message id (immutable id when the mailbox supports it).
     pub id: String,
@@ -30,6 +34,28 @@ pub struct MessageMeta {
     pub is_read: bool,
     /// Follow-up flag set.
     pub flagged: bool,
+}
+
+fn redacted(value: Option<&String>) -> &'static str {
+    if value.is_some() {
+        "<redacted>"
+    } else {
+        "<none>"
+    }
+}
+
+impl fmt::Debug for MessageMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageMeta")
+            .field("id", &self.id)
+            .field("folder_id", &self.folder_id)
+            .field("from", &redacted(self.from.as_ref()))
+            .field("subject", &redacted(self.subject.as_ref()))
+            .field("received", &self.received)
+            .field("is_read", &self.is_read)
+            .field("flagged", &self.flagged)
+            .finish()
+    }
 }
 
 /// Why a cache operation failed.
@@ -237,6 +263,14 @@ pub(crate) mod tests {
             is_read: false,
             flagged: false,
         }
+    }
+
+    #[test]
+    fn debug_hides_sender_and_subject() {
+        let printed = format!("{:?}", meta("m1", "inbox"));
+        assert!(!printed.contains('@'), "{printed}");
+        assert!(!printed.contains("Hello"), "{printed}");
+        assert!(printed.contains("m1"));
     }
 
     #[test]

@@ -25,12 +25,23 @@ pub enum Change {
 }
 
 /// Where the sync goes after this page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` hides the link, which carries the sync state token.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Next {
     /// More pages follow: fetch this `@odata.nextLink`.
     Page(String),
     /// Last page: keep this `@odata.deltaLink` for the next sync.
     Done(String),
+}
+
+impl std::fmt::Debug for Next {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Page(_) => f.write_str("Page(<redacted>)"),
+            Self::Done(_) => f.write_str("Done(<redacted>)"),
+        }
+    }
 }
 
 /// One parsed delta page.
@@ -238,6 +249,17 @@ mod tests {
                 "{foreign}"
             );
         }
+    }
+
+    #[test]
+    fn debug_hides_links_and_mail_content() {
+        let page = DeltaPage {
+            changes: vec![Change::Upsert(meta("m1", "inbox"))],
+            next: Next::Done(DONE.to_owned()),
+        };
+        let printed = format!("{page:?}");
+        assert!(!printed.contains("deltatoken"), "{printed}");
+        assert!(!printed.contains('@'), "{printed}");
     }
 
     #[test]

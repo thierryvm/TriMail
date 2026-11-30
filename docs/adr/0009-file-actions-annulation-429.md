@@ -28,7 +28,9 @@ cas d'erreur de clic. Il faut une file d'actions et un bouton « Annuler ».
 - **Annuler** :
   - action encore en file : on la retire, et on remet le cache comme avant ;
   - action déjà envoyée : on met en file l'action inverse (remettre dans le
-    dossier d'origine, remettre l'ancien état).
+    dossier d'origine, remettre l'ancien état), sauf si une action plus
+    récente a déjà changé ce message : dans ce cas on ne fait rien et on le
+    dit (« dépassée »), pour ne pas défaire aussi l'action plus récente.
 - **Ordre** : les actions partent une par une, dans l'ordre (Graph limite à
   4 requêtes simultanées par boîte). Le regroupement par `$batch` viendra en
   P1 pour les tris de masse.

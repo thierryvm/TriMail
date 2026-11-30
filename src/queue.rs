@@ -152,6 +152,9 @@ pub enum Undone {
         /// Sequence number of the inverse action.
         seq: u64,
     },
+    /// The action was already online and a later change replaced its
+    /// result: nothing was done, so that later change is kept.
+    Superseded,
 }
 
 /// Undoes a queued action.
@@ -171,6 +174,14 @@ pub fn undo<C: MailCache + ?Sized>(cache: &mut C, seq: u64) -> Result<Undone, Ca
         .ok_or(CacheError::UnknownAction(seq))?;
     let inverse = queued.action.inverse();
     if queued.sent {
+        // Graph moves only take a destination, so sending the inverse of an
+        // outdated action would also undo every later one: refuse instead.
+        let still_applied = cache
+            .message(queued.action.message_id())?
+            .is_some_and(|message| queued.action.is_applied_to(&message));
+        if !still_applied {
+            return Ok(Undone::Superseded);
+        }
         let new_seq = enqueue(cache, inverse)?;
         // Forget the original so the same action cannot be undone twice.
         cache.remove_action(seq)?;
@@ -471,6 +482,23 @@ mod tests {
         assert!(!queued[0].sent);
         assert_eq!(cache.message("m1")?, Some(meta("m1", "inbox")));
         assert_eq!(undo(&mut cache, seq), Err(CacheError::UnknownAction(seq)));
+        Ok(())
+    }
+
+    #[test]
+    fn undo_sent_action_does_not_override_a_later_one() -> Result<(), CacheError> {
+        let mut cache = MemoryCache::new();
+        cache.upsert_message(meta("m1", "inbox"))?;
+        let first = enqueue(&mut cache, mv("m1", "inbox", "archive"))?;
+        let second = enqueue(&mut cache, mv("m1", "archive", "receipts"))?;
+        cache.mark_sent(first)?;
+        cache.mark_sent(second)?;
+        assert_eq!(undo(&mut cache, first)?, Undone::Superseded);
+        assert_eq!(cache.actions()?.len(), 2);
+        assert_eq!(
+            cache.message("m1")?.map(|m| m.folder_id),
+            Some("receipts".to_owned())
+        );
         Ok(())
     }
 
