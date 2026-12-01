@@ -101,6 +101,10 @@ enum CliError {
     CachePath,
     #[error("cache local : {0}")]
     Cache(#[from] trimail::cache::CacheError),
+    #[error(
+        "impossible d'effacer le cache local ({0}) ; ferme toute autre instance de TriMail puis relance `trimail logout` (rien d'autre n'a été effacé)"
+    )]
+    CacheWipe(trimail::cache::CacheError),
     #[error("Microsoft Graph limite encore les requêtes après {0} essais ; réessaie plus tard")]
     Throttled(u32),
     #[error(
@@ -298,7 +302,7 @@ fn logout(
     selector: Option<&str>,
 ) -> Result<(), CliError> {
     let account = select_account(&list.load()?, selector)?;
-    let cache_file = sqlite_cache::default_cache_path(&account.provider, &account.id);
+    let cache_file = sqlite_cache::default_cache_path(PROVIDER_GRAPH, &account.id);
     forget_account(store, list, &account, cache_file.as_deref())?;
     println!(
         "Compte « {} » déconnecté : jeton et cache local effacés.",
@@ -309,17 +313,17 @@ fn logout(
 }
 
 /// Removes everything kept locally for an account. The cache goes first:
-/// if it cannot be deleted, the token and the list entry stay, so running
-/// `logout` again retries the whole thing instead of leaving mail behind.
+/// if it cannot be located or deleted, the token and the list entry stay,
+/// so running `logout` again retries the whole thing instead of leaving
+/// mail behind with no account pointing to it.
 fn forget_account(
     store: &impl TokenStore,
     list: &AccountList,
     account: &Account,
     cache_file: Option<&std::path::Path>,
 ) -> Result<(), CliError> {
-    if let Some(path) = cache_file {
-        sqlite_cache::wipe(path)?;
-    }
+    let path = cache_file.ok_or(CliError::CachePath)?;
+    sqlite_cache::wipe(path).map_err(CliError::CacheWipe)?;
     store.delete(&account.id)?;
     list.remove(&account.provider, &account.id)?;
     Ok(())
@@ -638,7 +642,24 @@ mod tests {
         // by `remove_file`, on any OS.
         let cache_file = dir.join("graph-a1.sqlite3");
         std::fs::create_dir_all(cache_file.join("inner")).unwrap();
-        assert!(forget_account(&store, &list, &account("a1", "Perso"), Some(&cache_file)).is_err());
+        assert!(matches!(
+            forget_account(&store, &list, &account("a1", "Perso"), Some(&cache_file)),
+            Err(CliError::CacheWipe(_))
+        ));
+        assert_eq!(store.load("a1").unwrap().as_deref(), Some("rt"));
+        assert_eq!(list.load().unwrap(), vec![account("a1", "Perso")]);
+    }
+
+    #[test]
+    fn logout_keeps_token_when_cache_location_is_unknown() {
+        let dir = test_dir("logout-nopath");
+        let store = MemoryStore::default();
+        let list = AccountList::at(dir.join("accounts.json"));
+        save_account(&store, &list, "a1", "rt", "Perso").unwrap();
+        assert!(matches!(
+            forget_account(&store, &list, &account("a1", "Perso"), None),
+            Err(CliError::CachePath)
+        ));
         assert_eq!(store.load("a1").unwrap().as_deref(), Some("rt"));
         assert_eq!(list.load().unwrap(), vec![account("a1", "Perso")]);
     }
