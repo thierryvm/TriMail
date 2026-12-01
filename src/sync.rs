@@ -105,6 +105,11 @@ pub fn is_delta_link(link: &str) -> bool {
     {
         return false;
     }
+    // The origin is matched as written, like the check in `fetch`, so a
+    // link passing here is never refused there as foreign.
+    if !link.starts_with(GRAPH_ORIGIN) {
+        return false;
+    }
     let path = link.split_once('?').map_or(link, |(path, _)| path);
     let prefix = format!("{GRAPH_ORIGIN}v1.0/me/mailfolders");
     let Some(rest) = strip_prefix_ignore_case(path, &prefix) else {
@@ -348,7 +353,15 @@ where
         if !followed.insert(link_hash(&url)) {
             return Err(SyncError::Stuck);
         }
-        let body = match source.fetch(&url).await {
+        // The deadline also bounds a fetch stuck in retries or waits; a
+        // dropped fetch has saved nothing.
+        let fetched = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), source.fetch(&url))
+                .await
+                .map_err(|_| SyncError::OutOfTime)?,
+            None => source.fetch(&url).await,
+        };
+        let body = match fetched {
             Ok(body) => body,
             Err(FetchError::Http { status, code })
                 if delta::needs_full_resync(status, code.as_deref()) =>
@@ -472,13 +485,21 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
     /// One request, retried on throttling and network errors while both
     /// the policy and the run budget allow.
     async fn fetch_once(&self, url: &str) -> Result<Value, FetchError> {
-        let calls = Cell::new(0_u32);
-        throttle::run_with_retry(&self.policy, &self.sleeper, throttle::clock_jitter, || {
-            let is_retry = calls.get() > 0;
-            calls.set(calls.get().saturating_add(1));
-            let refused = is_retry && !self.take_retry();
-            self.attempt(url, refused)
-        })
+        // A retry is taken from the budget when the failure happens, before
+        // any wait, so a spent budget ends the fetch without sleeping first.
+        throttle::run_with_retry(
+            &self.policy,
+            &self.sleeper,
+            throttle::clock_jitter,
+            || async move {
+                match self.attempt(url).await {
+                    Err(Failure::Throttled { .. }) if !self.take_retry() => {
+                        Err(Failure::Fatal(FetchError::RetryBudget))
+                    }
+                    other => other,
+                }
+            },
+        )
         .await
         .map_err(|err| match err {
             RetryError::GaveUp { attempts } => FetchError::Throttled { attempts },
@@ -496,10 +517,7 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
         true
     }
 
-    async fn attempt(&self, url: &str, refused: bool) -> Result<Value, Failure<FetchError>> {
-        if refused {
-            return Err(Failure::Fatal(FetchError::RetryBudget));
-        }
+    async fn attempt(&self, url: &str) -> Result<Value, Failure<FetchError>> {
         // A request that did not complete (connection reset, timeout) is
         // retried like a throttled one: the delta link is safe to replay.
         let resp = self
@@ -896,6 +914,7 @@ mod tests {
         let base = format!("{GRAPH_ORIGIN}v1.0/me/mailFolders");
         for bad in [
             String::new(),
+            "HTTPS://GRAPH.MICROSOFT.COM/v1.0/me/mailFolders/inbox/messages/delta".to_owned(),
             "https://evil.example/v1.0/me/mailFolders/inbox/messages/delta".to_owned(),
             format!("{GRAPH_ORIGIN}v1.0/me/messages/delta"),
             format!("{GRAPH_ORIGIN}beta/me/mailFolders/inbox/messages/delta"),
@@ -980,6 +999,24 @@ mod tests {
         let stats = sync_folder_until(&mut cache, "inbox", &mut source, deadline).await?;
         assert_eq!(stats.upserts, 1);
         Ok(())
+    }
+
+    /// A source whose fetch never ends, like one stuck in long waits.
+    struct Hang;
+
+    impl PageSource for Hang {
+        async fn fetch(&mut self, _: &str) -> Result<Value, FetchError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_cuts_a_fetch_that_hangs() {
+        let mut cache = MemoryCache::new();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let result = sync_folder_until(&mut cache, "inbox", &mut Hang, deadline).await;
+        assert_eq!(result, Err(SyncError::OutOfTime));
+        assert_eq!(cache.delta_link("inbox"), Ok(None));
     }
 
     /// Sleeps for no time, so retry tests run instantly.
