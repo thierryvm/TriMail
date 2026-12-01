@@ -298,10 +298,30 @@ fn logout(
     selector: Option<&str>,
 ) -> Result<(), CliError> {
     let account = select_account(&list.load()?, selector)?;
+    let cache_file = sqlite_cache::default_cache_path(&account.provider, &account.id);
+    forget_account(store, list, &account, cache_file.as_deref())?;
+    println!(
+        "Compte « {} » déconnecté : jeton et cache local effacés.",
+        account.label
+    );
+    println!("Pour retirer aussi l'autorisation chez Microsoft : {REVOKE_URL}");
+    Ok(())
+}
+
+/// Removes everything kept locally for an account. The cache goes first:
+/// if it cannot be deleted, the token and the list entry stay, so running
+/// `logout` again retries the whole thing instead of leaving mail behind.
+fn forget_account(
+    store: &impl TokenStore,
+    list: &AccountList,
+    account: &Account,
+    cache_file: Option<&std::path::Path>,
+) -> Result<(), CliError> {
+    if let Some(path) = cache_file {
+        sqlite_cache::wipe(path)?;
+    }
     store.delete(&account.id)?;
     list.remove(&account.provider, &account.id)?;
-    println!("Compte « {} » déconnecté et jeton effacé.", account.label);
-    println!("Pour retirer aussi l'autorisation chez Microsoft : {REVOKE_URL}");
     Ok(())
 }
 
@@ -589,6 +609,36 @@ mod tests {
         let store = MemoryStore::default();
         let list = AccountList::at(test_dir("ok").join("accounts.json"));
         save_account(&store, &list, "a1", "rt", "Perso").unwrap();
+        assert_eq!(store.load("a1").unwrap().as_deref(), Some("rt"));
+        assert_eq!(list.load().unwrap(), vec![account("a1", "Perso")]);
+    }
+
+    #[test]
+    fn logout_wipes_cache_token_and_account() {
+        let dir = test_dir("logout");
+        let store = MemoryStore::default();
+        let list = AccountList::at(dir.join("accounts.json"));
+        save_account(&store, &list, "a1", "rt", "Perso").unwrap();
+        let cache_file = dir.join("graph-a1.sqlite3");
+        SqliteCache::open(&cache_file).unwrap();
+        assert!(cache_file.exists());
+        forget_account(&store, &list, &account("a1", "Perso"), Some(&cache_file)).unwrap();
+        assert!(!cache_file.exists());
+        assert_eq!(store.load("a1").unwrap(), None);
+        assert!(list.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn logout_keeps_token_when_cache_cannot_be_removed() {
+        let dir = test_dir("logout-stuck");
+        let store = MemoryStore::default();
+        let list = AccountList::at(dir.join("accounts.json"));
+        save_account(&store, &list, "a1", "rt", "Perso").unwrap();
+        // A non-empty directory in place of the cache file cannot be removed
+        // by `remove_file`, on any OS.
+        let cache_file = dir.join("graph-a1.sqlite3");
+        std::fs::create_dir_all(cache_file.join("inner")).unwrap();
+        assert!(forget_account(&store, &list, &account("a1", "Perso"), Some(&cache_file)).is_err());
         assert_eq!(store.load("a1").unwrap().as_deref(), Some("rt"));
         assert_eq!(list.load().unwrap(), vec![account("a1", "Perso")]);
     }
