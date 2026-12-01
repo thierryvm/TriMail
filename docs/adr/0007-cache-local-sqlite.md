@@ -61,6 +61,17 @@ par Thierry le 30 novembre 2026.
   fichier lui-même (SQLCipher) est écarté pour l'instant : la clé devrait vivre
   dans le trousseau, et la compilation se complique sur les 3 OS. À rouvrir si
   on stocke un jour les corps de message.
+- Seul un fichier **abîmé ou étranger** (code SQLite `NOTADB`/`CORRUPT`,
+  `quick_check` en échec, schéma inconnu) est effacé. Un fichier verrouillé par
+  un autre TriMail, un problème de droits ou d'entrée/sortie remonte en erreur
+  et le fichier est gardé : il peut contenir des actions pas encore envoyées.
+- Sous Unix, un fichier existant est remis en `0600` à chaque ouverture et le
+  dossier `cache/` en `0700`. `wipe` efface aussi les fichiers annexes
+  (`-journal`, `-wal`, `-shm`).
+- **Risque restant** : les liens delta (`deltaLink`) sont stockés en clair. Ce
+  sont des curseurs de reprise, inutilisables sans un jeton d'accès, qui reste
+  dans le trousseau (ADR 0005). Quelqu'un qui lit le fichier apprend où en est
+  la synchro, pas plus.
 - Vérifié : `rusqlite` 0.43.0 est la dernière version publiée (`cargo search`,
   30 novembre 2026).
 - Supposé : la taille reste modeste (quelques Mo pour 50 000 messages sans

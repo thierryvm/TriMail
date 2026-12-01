@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension as _, Row, params};
+use rusqlite::{Connection, ErrorCode, OptionalExtension as _, Row, params};
 
 use crate::cache::{CacheError, MailCache, MessageMeta};
 use crate::jwt::is_valid_account_id;
@@ -60,6 +60,48 @@ fn storage(err: rusqlite::Error) -> CacheError {
 
 fn io_error(err: &std::io::Error) -> CacheError {
     CacheError::Storage(format!("cache file: {:?}", err.kind()))
+}
+
+/// Why opening a cache file failed.
+#[derive(Debug, PartialEq, Eq)]
+enum Opening {
+    /// The file is not a usable TriMail cache: it may be thrown away.
+    Unusable,
+    /// Anything else (lock held by another process, permissions, I/O):
+    /// the file must be kept, since it may hold unsent actions.
+    Failed(CacheError),
+}
+
+impl Opening {
+    fn into_error(self) -> CacheError {
+        match self {
+            Self::Unusable => CacheError::Storage("cache file unusable".to_owned()),
+            Self::Failed(err) => err,
+        }
+    }
+}
+
+/// Only a damaged or foreign file is unusable; every other SQLite error
+/// (busy, locked, I/O, permissions) is transient or environmental.
+#[allow(clippy::needless_pass_by_value)] // used as `map_err(classify)`
+fn classify(err: rusqlite::Error) -> Opening {
+    match err.sqlite_error_code() {
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt) => Opening::Unusable,
+        _ => Opening::Failed(storage(err)),
+    }
+}
+
+/// Restricts a path to its owner on Unix (`0o600` file, `0o700` folder).
+/// Windows relies on the private ACL of the user profile.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps, unused_variables))]
+fn restrict(path: &Path, mode: u32) -> Result<(), CacheError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .map_err(|err| io_error(&err))?;
+    }
+    Ok(())
 }
 
 /// Whether a provider name is safe in a file name (`graph`, `imap`…).
@@ -120,15 +162,24 @@ pub fn default_cache_path(provider: &str, account_id: &str) -> Option<PathBuf> {
     )
 }
 
-/// Deletes the cache file of an account and its journal, if present.
+/// Deletes the cache file of an account and its side files (rollback
+/// journal, WAL), if present.
 ///
 /// # Errors
 ///
 /// [`CacheError::Storage`] when a file exists but cannot be removed.
 pub fn wipe(path: &Path) -> Result<(), CacheError> {
-    let mut journal = path.as_os_str().to_owned();
-    journal.push("-journal");
-    for file in [path.to_path_buf(), PathBuf::from(journal)] {
+    let side = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    for file in [
+        path.to_path_buf(),
+        side("-journal"),
+        side("-wal"),
+        side("-shm"),
+    ] {
         match fs::remove_file(&file) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -161,7 +212,9 @@ impl SqliteCache {
     /// Opens the cache file, creating it (and its folder) when missing.
     ///
     /// A file that is not a usable TriMail cache (corrupt, foreign or older
-    /// schema) is deleted and recreated empty.
+    /// schema) is deleted and recreated empty. Any other failure (file locked
+    /// by another TriMail, permissions, I/O) is returned and the file is
+    /// kept, because it may hold actions not yet sent.
     ///
     /// # Errors
     ///
@@ -169,12 +222,16 @@ impl SqliteCache {
     pub fn open(path: &Path) -> Result<Self, CacheError> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|err| io_error(&err))?;
+            restrict(dir, 0o700)?;
         }
-        if let Ok(cache) = Self::open_existing(path) {
-            return Ok(cache);
+        match Self::open_existing(path) {
+            Ok(cache) => Ok(cache),
+            Err(Opening::Failed(err)) => Err(err),
+            Err(Opening::Unusable) => {
+                wipe(path)?;
+                Self::open_existing(path).map_err(Opening::into_error)
+            }
         }
-        wipe(path)?;
-        Self::open_existing(path)
     }
 
     /// An empty cache that lives in memory only.
@@ -184,43 +241,46 @@ impl SqliteCache {
     /// [`CacheError::Storage`] when SQLite cannot start.
     pub fn open_in_memory() -> Result<Self, CacheError> {
         let conn = Connection::open_in_memory().map_err(storage)?;
-        Self::prepare(conn)
+        Self::prepare(conn).map_err(Opening::into_error)
     }
 
-    fn open_existing(path: &Path) -> Result<Self, CacheError> {
+    fn open_existing(path: &Path) -> Result<Self, Opening> {
         match create_private(path) {
             Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(io_error(&err)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // A file left by an older build or a restore may be wider.
+                restrict(path, 0o600).map_err(Opening::Failed)?;
+            }
+            Err(err) => return Err(Opening::Failed(io_error(&err))),
         }
-        let conn = Connection::open(path).map_err(storage)?;
+        let conn = Connection::open(path).map_err(classify)?;
         Self::prepare(conn)
     }
 
     /// Checks the schema, creating it in an empty database.
-    fn prepare(conn: Connection) -> Result<Self, CacheError> {
+    fn prepare(conn: Connection) -> Result<Self, Opening> {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(storage)?;
+            .map_err(classify)?;
         if version == SCHEMA_VERSION {
             let ok: String = conn
                 .query_row("PRAGMA quick_check", [], |row| row.get(0))
-                .map_err(storage)?;
+                .map_err(classify)?;
             if ok != "ok" {
-                return Err(CacheError::Storage("cache file damaged".to_owned()));
+                return Err(Opening::Unusable);
             }
             return Ok(Self { conn });
         }
         let tables: i64 = conn
             .query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get(0))
-            .map_err(storage)?;
+            .map_err(classify)?;
         if version != 0 || tables != 0 {
-            return Err(CacheError::Storage("unknown cache schema".to_owned()));
+            return Err(Opening::Unusable);
         }
         conn.execute_batch(&format!(
             "BEGIN; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
         ))
-        .map_err(storage)?;
+        .map_err(classify)?;
         Ok(Self { conn })
     }
 }
@@ -599,6 +659,86 @@ mod tests {
         drop(SqliteCache::open(&path)?);
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn locked_file_is_kept_with_its_queue() -> Result<(), CacheError> {
+        let path = temp_path("locked");
+        {
+            let mut cache = SqliteCache::open(&path)?;
+            cache.push_action(Action::SetRead {
+                id: "m1".to_owned(),
+                read: true,
+                was: false,
+            })?;
+        }
+        let holder = Connection::open(&path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        // Another TriMail holds the lock: opening fails, nothing is wiped.
+        assert!(SqliteCache::open(&path).is_err());
+        holder.execute_batch("COMMIT;").unwrap();
+        drop(holder);
+        assert_eq!(SqliteCache::open(&path)?.actions()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn only_damage_makes_a_file_unusable() {
+        let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        assert_eq!(
+            classify(failure(rusqlite::ffi::SQLITE_NOTADB)),
+            Opening::Unusable
+        );
+        assert_eq!(
+            classify(failure(rusqlite::ffi::SQLITE_CORRUPT)),
+            Opening::Unusable
+        );
+        for code in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_CANTOPEN,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_PERM,
+        ] {
+            assert!(
+                matches!(classify(failure(code)), Opening::Failed(_)),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn wipe_removes_side_files() -> Result<(), CacheError> {
+        let path = temp_path("side");
+        drop(SqliteCache::open(&path)?);
+        let mut sides = Vec::new();
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            fs::write(&name, b"x").unwrap();
+            sides.push(PathBuf::from(name));
+        }
+        wipe(&path)?;
+        assert!(sides.iter().all(|side| !side.exists()));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_wide_file_is_tightened_on_unix() -> Result<(), CacheError> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = temp_path("wide");
+        drop(SqliteCache::open(&path)?);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(SqliteCache::open(&path)?);
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let dir_mode = fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
         Ok(())
     }
 
