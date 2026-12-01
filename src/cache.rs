@@ -5,7 +5,7 @@
 //! is the queue of actions not yet sent (ADR 0009).
 //!
 //! The core talks to the [`MailCache`] trait. [`MemoryCache`] backs the
-//! tests; a SQLite implementation comes once its crate is approved.
+//! tests; [`crate::sqlite_cache::SqliteCache`] keeps it on disk.
 
 use std::collections::BTreeMap;
 use std::fmt;

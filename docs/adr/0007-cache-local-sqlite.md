@@ -1,7 +1,7 @@
 # ADR 0007 — Cache local SQLite, la boîte en ligne reste la référence
 
 - **Date** : 30 novembre 2026
-- **Statut** : proposée
+- **Statut** : acceptée
 
 ## Contexte
 
@@ -32,8 +32,8 @@ jeton hors du trousseau (ADR 0005), aucun contenu de mail dans un log.
 
 ## Décision
 
-**Option 1, `rusqlite` 0.43 avec `bundled`** — sous réserve de l'accord de
-Thierry, demandé le 30 novembre 2026 (nouvelle dépendance).
+**Option 1, `rusqlite` 0.43 avec `bundled`** — nouvelle dépendance acceptée
+par Thierry le 30 novembre 2026.
 
 - **Un fichier par compte** : `<dossier de données>/TriMail/cache/<provider>-<id stable>.sqlite3`
   (`%LOCALAPPDATA%` sous Windows, `~/Library/Application Support` sous macOS,
