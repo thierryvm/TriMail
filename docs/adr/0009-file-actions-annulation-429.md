@@ -44,7 +44,19 @@ cas d'erreur de clic. Il faut une file d'actions et un bouton « Annuler ».
     l'action reste en file et on le signale.
   - **404** (message disparu en ligne) ou **400** : l'action est abandonnée, le
     cache est corrigé par la synchro suivante, Thierry est prévenu.
-  - **401** : on rafraîchit le jeton une fois, puis on réessaie.
+  - **Coupure réseau** (connexion refusée ou coupée, délai dépassé, réponse
+    tronquée) : traitée comme un 503 sans `Retry-After`, donc réessayée avec
+    le même recul (ajouté le 1er décembre 2026).
+  - **Budget global** : une même exécution (une synchro, par exemple) ne
+    s'autorise que **40 nouvelles tentatives** au total, toutes requêtes
+    confondues. Au-delà, on s'arrête et on dit de réessayer plus tard, au
+    lieu d'attendre des heures sur un réseau en panne.
+  - **401** : on renouvelle le jeton (en enregistrant le nouveau jeton de
+    rafraîchissement si Microsoft en envoie un), puis on refait la requête
+    une fois. Au plus **3 renouvellements** par exécution : une synchro
+    d'une grosse boîte peut durer plus longtemps que la vie d'un jeton
+    d'accès (environ une heure). Si le renouvellement échoue, on s'arrête et
+    on conseille `trimail login`.
 - **Logs** : on journalise le type d'action, le code HTTP et le nombre de
   tentatives. Jamais l'expéditeur, le sujet ni l'adresse.
 

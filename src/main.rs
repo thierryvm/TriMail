@@ -3,6 +3,7 @@
 
 use std::io::Write as _;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
@@ -105,8 +106,28 @@ enum CliError {
         "impossible d'effacer le cache local ({0}) ; ferme toute autre instance de TriMail puis relance `trimail logout` (rien d'autre n'a été effacé)"
     )]
     CacheWipe(trimail::cache::CacheError),
-    #[error("Microsoft Graph limite encore les requêtes après {0} essais ; réessaie plus tard")]
+    #[error(
+        "Microsoft Graph reste injoignable ou limite encore les requêtes après {0} essais ; réessaie plus tard"
+    )]
     Throttled(u32),
+    #[error(
+        "trop d'erreurs réseau ou de limitations pendant cette synchronisation ; réessaie plus tard (la synchronisation reprendra où elle s'est arrêtée)"
+    )]
+    RetryBudget,
+    #[error(
+        "le renouvellement de la session a échoué ; relance `trimail sync`, puis `trimail login` si le problème persiste"
+    )]
+    TokenRefresh,
+    #[error("lien de synchronisation inattendu de Microsoft Graph refusé")]
+    UnexpectedLink,
+    #[error(
+        "Microsoft Graph renvoie le même lien de synchronisation en boucle ; réessaie plus tard"
+    )]
+    Stuck,
+    #[error(
+        "la synchronisation a dépassé le temps alloué ; relance `trimail sync` pour continuer (rien n'est perdu)"
+    )]
+    OutOfTime,
     #[error(
         "Microsoft Graph a répondu avec le code HTTP {0} ; relance `trimail sync` (la synchronisation reprendra où elle s'est arrêtée)"
     )]
@@ -132,6 +153,8 @@ impl From<SyncError> for CliError {
                 FetchError::Parse => Self::GraphParse,
                 FetchError::Throttled { attempts } => Self::Throttled(attempts),
                 FetchError::ForeignUrl => Self::ForeignLink,
+                FetchError::RetryBudget => Self::RetryBudget,
+                FetchError::TokenRefresh => Self::TokenRefresh,
             },
             SyncError::Delta(delta) => match delta {
                 trimail::delta::DeltaError::ForeignLink => Self::ForeignLink,
@@ -141,6 +164,9 @@ impl From<SyncError> for CliError {
             SyncError::Cache(cache) => Self::Cache(cache),
             SyncError::ResyncLoop => Self::ResyncLoop,
             SyncError::TooManyPages => Self::TooManyPages,
+            SyncError::UnexpectedLink => Self::UnexpectedLink,
+            SyncError::Stuck => Self::Stuck,
+            SyncError::OutOfTime => Self::OutOfTime,
         }
     }
 }
@@ -361,6 +387,23 @@ async fn access_token(
     Ok(refreshed.access_token)
 }
 
+/// Renews the access token mid-sync through the same path as
+/// [`access_token`], so a rotated refresh token is saved. Errors are not
+/// shown: the sync reports a failed renewal on its own.
+struct Renewer<'a, S> {
+    client_id: &'a ClientId,
+    store: &'a S,
+    account: &'a Account,
+}
+
+impl<S: TokenStore> sync::TokenSource for Renewer<'_, S> {
+    async fn fresh_token(&mut self) -> Option<String> {
+        access_token(self.client_id, self.store, self.account)
+            .await
+            .ok()
+    }
+}
+
 /// Validates the requested folders before any network call; defaults to the
 /// inbox and drops duplicates while keeping the order.
 fn checked_folders(requested: Vec<String>) -> Result<Vec<String>, CliError> {
@@ -396,10 +439,17 @@ async fn sync_command(
         access_token,
         RetryPolicy::default(),
         TokioSleeper,
+        Renewer {
+            client_id,
+            store,
+            account: &account,
+        },
     );
+    // One deadline for the whole run, so many folders cannot add up.
+    let deadline = Instant::now() + sync::RUN_TIME_BUDGET;
     println!("Compte « {} » : synchronisation…", account.label);
     for folder in folders {
-        let stats = sync::sync_folder(&mut cache, folder, &mut source).await?;
+        let stats = sync::sync_folder_until(&mut cache, folder, &mut source, deadline).await?;
         println!("{}", sync_summary(folder, &stats));
     }
     Ok(())
@@ -741,5 +791,16 @@ mod tests {
             CliError::from(SyncError::ResyncLoop),
             CliError::ResyncLoop
         ));
+        let budget: CliError = SyncError::Fetch(FetchError::RetryBudget).into();
+        assert!(budget.to_string().contains("reprendra"));
+        let renewal: CliError = SyncError::Fetch(FetchError::TokenRefresh).into();
+        assert!(renewal.to_string().contains("trimail login"));
+        let late = CliError::from(SyncError::OutOfTime);
+        assert!(late.to_string().contains("rien n'est perdu"));
+        assert!(matches!(
+            CliError::from(SyncError::UnexpectedLink),
+            CliError::UnexpectedLink
+        ));
+        assert!(matches!(CliError::from(SyncError::Stuck), CliError::Stuck));
     }
 }
