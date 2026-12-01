@@ -165,6 +165,11 @@ pub fn default_cache_path(provider: &str, account_id: &str) -> Option<PathBuf> {
 /// Deletes the cache file of an account and its side files (rollback
 /// journal, WAL), if present.
 ///
+/// Side files go first and the main file last: a stale hot journal or WAL
+/// left next to a recreated database could be replayed into it, while a
+/// main file that is still present simply marks an unfinished wipe that the
+/// next call completes.
+///
 /// # Errors
 ///
 /// [`CacheError::Storage`] when a file exists but cannot be removed.
@@ -175,10 +180,10 @@ pub fn wipe(path: &Path) -> Result<(), CacheError> {
         PathBuf::from(name)
     };
     for file in [
-        path.to_path_buf(),
         side("-journal"),
         side("-wal"),
         side("-shm"),
+        path.to_path_buf(),
     ] {
         match fs::remove_file(&file) {
             Ok(()) => {}
@@ -721,6 +726,19 @@ mod tests {
         }
         wipe(&path)?;
         assert!(sides.iter().all(|side| !side.exists()));
+        Ok(())
+    }
+
+    #[test]
+    fn wipe_keeps_the_main_file_until_side_files_are_gone() -> Result<(), CacheError> {
+        let path = temp_path("side-stuck");
+        drop(SqliteCache::open(&path)?);
+        // A non-empty directory cannot be removed by `remove_file`, on any OS.
+        let mut journal = path.as_os_str().to_owned();
+        journal.push("-journal");
+        fs::create_dir_all(PathBuf::from(journal).join("inner")).unwrap();
+        assert!(wipe(&path).is_err());
+        assert!(path.exists(), "main file must outlive a stuck side file");
         Ok(())
     }
 

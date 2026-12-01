@@ -48,7 +48,13 @@ par Thierry le 30 novembre 2026.
 - **Jetable** : si le fichier est absent, corrompu ou d'une ancienne version de
   schéma, TriMail le supprime et refait une synchro complète. Aucune donnée
   n'existe uniquement en local, sauf la file d'actions en attente (ADR 0009).
-- **Déconnexion** : `trimail logout` supprime aussi le cache du compte.
+- **Déconnexion** : `trimail logout` supprime aussi le cache du compte, avant
+  le jeton. Si le cache ne peut pas être effacé (fichier ouvert par une autre
+  instance), rien d'autre n'est touché et il suffit de relancer la commande.
+  Limite connue : la suppression retire le fichier mais ne l'écrase pas ; sur
+  un SSD, les expéditeurs et sujets peuvent rester récupérables sur le disque
+  avec des outils spécialisés. Le chiffrement du disque (BitLocker, FileVault,
+  LUKS) couvre ce risque.
 - **Abstraction** : le cœur parle à un trait `MailCache` ; SQLite en est une
   implémentation, une version en mémoire sert aux tests.
 
