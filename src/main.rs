@@ -1,5 +1,5 @@
-//! `trimail` command line: sign in, sign out and check the connection to a
-//! Microsoft mailbox through Microsoft Graph.
+//! `trimail` command line: sign in, sign out, check the connection to a
+//! Microsoft mailbox and sync its folders into the local cache.
 
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -9,7 +9,10 @@ use serde::Deserialize;
 
 use trimail::accounts::{self, Account, AccountList, AccountsError};
 use trimail::auth::{self, AuthError};
+use trimail::sqlite_cache::{self, SqliteCache};
 use trimail::store::{KeyringStore, StoreError, TokenStore};
+use trimail::sync::{self, FetchError, GraphSource, SyncError, SyncStats};
+use trimail::throttle::{RetryPolicy, TokioSleeper};
 use trimail::{CLIENT_ID_ENV, ClientId, ClientIdError};
 
 /// Provider name of Microsoft accounts in the account list (ADR 0006).
@@ -56,6 +59,16 @@ enum Commands {
         #[arg(long)]
         account: Option<String>,
     },
+    /// Met à jour le cache local depuis la boîte en ligne (synchronisation delta).
+    Sync {
+        /// Libellé ou identifiant du compte (facultatif s'il n'y en a qu'un).
+        #[arg(long)]
+        account: Option<String>,
+        /// Dossier à synchroniser, répétable : inbox, archive, sentitems,
+        /// drafts, junkemail, deleteditems (par défaut : inbox).
+        #[arg(long = "folder", value_name = "DOSSIER")]
+        folders: Vec<String>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -82,6 +95,58 @@ enum CliError {
     Network,
     #[error("réponse inattendue de Microsoft Graph")]
     GraphParse,
+    #[error("dossier inconnu « {0} » ; choix possibles : {1}")]
+    UnknownFolder(String, String),
+    #[error("impossible de déterminer l'emplacement du cache local")]
+    CachePath,
+    #[error("cache local : {0}")]
+    Cache(#[from] trimail::cache::CacheError),
+    #[error("Microsoft Graph limite encore les requêtes après {0} essais ; réessaie plus tard")]
+    Throttled(u32),
+    #[error(
+        "Microsoft Graph a répondu avec le code HTTP {0} ; relance `trimail sync` (la synchronisation reprendra où elle s'est arrêtée)"
+    )]
+    SyncHttp(u16),
+    #[error("réponse de Microsoft Graph trop volumineuse")]
+    TooLarge,
+    #[error("lien de synchronisation hors de Microsoft Graph refusé")]
+    ForeignLink,
+    #[error("Microsoft Graph refuse encore l'état de synchronisation après un redémarrage complet")]
+    ResyncLoop,
+    #[error("trop de pages de synchronisation en une fois ; relance `trimail sync`")]
+    TooManyPages,
+}
+
+impl From<SyncError> for CliError {
+    fn from(err: SyncError) -> Self {
+        match err {
+            SyncError::UnknownFolder => Self::UnknownFolder("?".to_owned(), folder_choices()),
+            SyncError::Fetch(fetch) => match fetch {
+                FetchError::Http { status, .. } => Self::SyncHttp(status),
+                FetchError::Network => Self::Network,
+                FetchError::TooLarge => Self::TooLarge,
+                FetchError::Parse => Self::GraphParse,
+                FetchError::Throttled { attempts } => Self::Throttled(attempts),
+                FetchError::ForeignUrl => Self::ForeignLink,
+            },
+            SyncError::Delta(delta) => match delta {
+                trimail::delta::DeltaError::ForeignLink => Self::ForeignLink,
+                trimail::delta::DeltaError::Cache(cache) => Self::Cache(cache),
+                _ => Self::GraphParse,
+            },
+            SyncError::Cache(cache) => Self::Cache(cache),
+            SyncError::ResyncLoop => Self::ResyncLoop,
+            SyncError::TooManyPages => Self::TooManyPages,
+        }
+    }
+}
+
+fn folder_choices() -> String {
+    sync::FOLDERS
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn config_message(err: ClientIdError) -> String {
@@ -137,6 +202,17 @@ async fn run(command: Commands) -> Result<(), CliError> {
                 &store,
                 &AccountList::open_default()?,
                 account.as_deref(),
+            )
+            .await
+        }
+        Commands::Sync { account, folders } => {
+            let folders = checked_folders(folders)?;
+            sync_command(
+                &client_id()?,
+                &store,
+                &AccountList::open_default()?,
+                account.as_deref(),
+                &folders,
             )
             .await
         }
@@ -236,18 +312,90 @@ async fn status(
     selector: Option<&str>,
 ) -> Result<(), CliError> {
     let account = select_account(&list.load()?, selector)?;
-    let refresh_token = store.load(&account.id)?.ok_or(CliError::NotLoggedIn)?;
-    let refreshed = auth::refresh(client_id, &refresh_token).await?;
-    if let Some(rotated) = &refreshed.refresh_token {
-        store.save(&account.id, rotated)?;
-    }
-    let counts = inbox_counts(&refreshed.access_token).await?;
+    let access_token = access_token(client_id, store, &account).await?;
+    let counts = inbox_counts(&access_token).await?;
     println!("Compte « {} » : connecté.", account.label);
     println!(
         "Boîte de réception : {} messages, dont {} non lus.",
         counts.total_item_count, counts.unread_item_count
     );
     Ok(())
+}
+
+/// Exchanges the stored refresh token for an access token, saving the
+/// rotated refresh token when Microsoft sends one.
+async fn access_token(
+    client_id: &ClientId,
+    store: &impl TokenStore,
+    account: &Account,
+) -> Result<String, CliError> {
+    let refresh_token = store.load(&account.id)?.ok_or(CliError::NotLoggedIn)?;
+    let refreshed = auth::refresh(client_id, &refresh_token).await?;
+    if let Some(rotated) = &refreshed.refresh_token {
+        store.save(&account.id, rotated)?;
+    }
+    Ok(refreshed.access_token)
+}
+
+/// Validates the requested folders before any network call; defaults to the
+/// inbox and drops duplicates while keeping the order.
+fn checked_folders(requested: Vec<String>) -> Result<Vec<String>, CliError> {
+    if requested.is_empty() {
+        return Ok(vec!["inbox".to_owned()]);
+    }
+    let mut folders: Vec<String> = Vec::new();
+    for folder in requested {
+        if !sync::is_known_folder(&folder) {
+            return Err(CliError::UnknownFolder(folder, folder_choices()));
+        }
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    Ok(folders)
+}
+
+async fn sync_command(
+    client_id: &ClientId,
+    store: &impl TokenStore,
+    list: &AccountList,
+    selector: Option<&str>,
+    folders: &[String],
+) -> Result<(), CliError> {
+    let account = select_account(&list.load()?, selector)?;
+    let path =
+        sqlite_cache::default_cache_path(PROVIDER_GRAPH, &account.id).ok_or(CliError::CachePath)?;
+    let mut cache = SqliteCache::open(&path)?;
+    let access_token = access_token(client_id, store, &account).await?;
+    let mut source = GraphSource::new(
+        auth::http_client()?,
+        access_token,
+        RetryPolicy::default(),
+        TokioSleeper,
+    );
+    println!("Compte « {} » : synchronisation…", account.label);
+    for folder in folders {
+        let stats = sync::sync_folder(&mut cache, folder, &mut source).await?;
+        println!("{}", sync_summary(folder, &stats));
+    }
+    Ok(())
+}
+
+/// One line per folder, counts only.
+fn sync_summary(folder: &str, stats: &SyncStats) -> String {
+    let name = sync::FOLDERS
+        .iter()
+        .find(|(id, _)| *id == folder)
+        .map_or(folder, |(_, name)| *name);
+    let restarted = if stats.restarted {
+        " (resynchronisation complète)"
+    } else {
+        ""
+    };
+    format!(
+        "{name} : {} nouveaux ou modifiés, {} retirés{restarted}.",
+        stats.upserts, stats.removals
+    )
 }
 
 async fn inbox_counts(access_token: &str) -> Result<FolderCounts, CliError> {
@@ -449,5 +597,78 @@ mod tests {
     fn cli_parses() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn sync_parses_repeated_folders() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "trimail",
+            "sync",
+            "--folder",
+            "inbox",
+            "--folder",
+            "junkemail",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Sync { account, folders } => {
+                assert_eq!(account, None);
+                assert_eq!(folders, ["inbox", "junkemail"]);
+            }
+            _ => panic!("expected the sync command"),
+        }
+    }
+
+    #[test]
+    fn folders_default_to_inbox() {
+        assert_eq!(checked_folders(Vec::new()).unwrap(), ["inbox"]);
+    }
+
+    #[test]
+    fn folders_are_deduplicated_in_order() {
+        let requested = ["junkemail", "inbox", "junkemail"]
+            .map(String::from)
+            .to_vec();
+        assert_eq!(checked_folders(requested).unwrap(), ["junkemail", "inbox"]);
+    }
+
+    #[test]
+    fn unknown_folder_is_refused_before_any_network_call() {
+        let requested = ["inbox", "../secret"].map(String::from).to_vec();
+        let err = checked_folders(requested).unwrap_err();
+        assert!(matches!(&err, CliError::UnknownFolder(name, _) if name == "../secret"));
+        assert!(err.to_string().contains("deleteditems"));
+    }
+
+    #[test]
+    fn summary_shows_counts_and_french_folder_name() {
+        let stats = SyncStats {
+            pages: 3,
+            upserts: 12,
+            removals: 2,
+            restarted: true,
+        };
+        let line = sync_summary("inbox", &stats);
+        assert!(line.contains("12 nouveaux ou modifiés"), "{line}");
+        assert!(line.contains("2 retirés"), "{line}");
+        assert!(line.contains("resynchronisation complète"), "{line}");
+        assert!(!line.starts_with("inbox"), "{line}");
+    }
+
+    #[test]
+    fn sync_errors_map_to_actionable_messages() {
+        let throttled: CliError = SyncError::Fetch(FetchError::Throttled { attempts: 6 }).into();
+        assert!(throttled.to_string().contains("réessaie plus tard"));
+        let expired: CliError = SyncError::Fetch(FetchError::Http {
+            status: 401,
+            code: None,
+        })
+        .into();
+        assert!(expired.to_string().contains("relance `trimail sync`"));
+        assert!(matches!(
+            CliError::from(SyncError::ResyncLoop),
+            CliError::ResyncLoop
+        ));
     }
 }
