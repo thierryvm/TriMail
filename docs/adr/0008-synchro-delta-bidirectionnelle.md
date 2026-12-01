@@ -43,6 +43,18 @@ retélécharger à chaque fois.
 - **Conflits** : **la boîte en ligne gagne toujours.** Si une action locale
   échoue parce que le message a changé ou disparu en ligne, on l'abandonne, on
   le signale à Thierry et on resynchronise.
+- **Garde-fous d'une synchro** (ajoutés le 1er décembre 2026, après la revue
+  sécurité de `trimail sync`) :
+  - un lien de reprise (enregistré dans le cache ou reçu de Graph) doit viser
+    Microsoft Graph **et** la requête *delta* des messages d'un dossier
+    (`v1.0/me/mailFolders/<id>/messages/delta`). Un lien enregistré qui ne
+    colle pas est jeté et le dossier repart de zéro ; un lien reçu qui ne
+    colle pas arrête la synchro sans rien enregistrer ;
+  - si Graph renvoie un lien déjà suivi pendant la même synchro, on s'arrête
+    (sinon on tournerait en rond jusqu'à la limite de pages) ;
+  - une synchro dure au plus **2 heures**, tous dossiers confondus. Au-delà,
+    on s'arrête proprement : tout ce qui a été appliqué est gardé, et
+    `trimail sync` reprend là où elle s'est arrêtée.
 - **Identifiants stables** : on envoie l'en-tête `Prefer: IdType="ImmutableId"`
   sur toutes les requêtes, pour qu'un message déplacé garde le même
   identifiant.

@@ -2,14 +2,23 @@
 //!
 //! [`sync_folder`] drives the loop: it starts from the saved resume link
 //! (or a fresh delta query), applies each page with [`crate::delta`], and
-//! starts the folder over when Graph says the sync state is gone.
+//! starts the folder over when Graph says the sync state is gone. Every
+//! link is checked to be a mail folder delta query before it is followed
+//! or saved, a link seen twice stops the run, and [`sync_folder_until`]
+//! adds a deadline.
 //!
 //! Fetching a page is behind [`PageSource`], so the loop is tested without
 //! network. [`GraphSource`] is the real one: one bearer request per page,
-//! throttling handled by [`crate::throttle`], body size capped.
+//! throttling and network errors retried through [`crate::throttle`]
+//! within a per-run budget, the access token renewed once on a 401, body
+//! size capped.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use thiserror::Error;
@@ -48,6 +57,20 @@ const MAX_ERROR_BODY: usize = 16 * 1024;
 /// answering with new links cannot keep TriMail busy forever.
 pub const MAX_PAGES: u32 = 20_000;
 
+/// Wall-clock time one `trimail sync` run may spend. Every applied page is
+/// saved, so the next run carries on from where this one stopped.
+pub const RUN_TIME_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Retries (throttling or network) one [`GraphSource`] may spend over the
+/// whole run, on top of the per-request limit of [`RetryPolicy`].
+pub const RETRY_BUDGET: u32 = 40;
+
+/// Access-token renewals one [`GraphSource`] may ask for in a run.
+pub const MAX_TOKEN_REFRESHES: u32 = 3;
+
+/// Longest folder id accepted in a delta link.
+const MAX_FOLDER_ID: usize = 512;
+
 /// Whether `folder` is one of [`FOLDERS`].
 #[must_use]
 pub fn is_known_folder(folder: &str) -> bool {
@@ -60,6 +83,107 @@ pub fn initial_url(folder: &str) -> Option<String> {
     is_known_folder(folder).then(|| {
         format!("{GRAPH_ORIGIN}v1.0/me/mailFolders/{folder}/messages/delta?$select={DELTA_SELECT}")
     })
+}
+
+/// Whether `link` is a Graph delta query of one mail folder's messages.
+///
+/// The host check alone keeps the token on Microsoft Graph; this one also
+/// keeps a tampered cache or an odd answer from pointing the sync at
+/// another Graph resource. Accepted path, case-insensitive:
+/// `v1.0/me/mailFolders/<id>` or `v1.0/me/mailFolders('<id>')`, then
+/// `/messages/delta` or `/messages/microsoft.graph.delta`, with or without
+/// `()`. The id is URL-safe base64 or a well-known name; the only escapes
+/// allowed in it are `%3D` (`=`) and `%2B` (`+`), so no `/` or `.` can hide
+/// there. The query string belongs to Graph and is not inspected, apart
+/// from refusing a fragment, a backslash, whitespace and control
+/// characters anywhere in the link.
+#[must_use]
+pub fn is_delta_link(link: &str) -> bool {
+    if link
+        .bytes()
+        .any(|b| b == b'#' || b == b'\\' || !b.is_ascii_graphic())
+    {
+        return false;
+    }
+    // The origin is matched as written, like the check in `fetch`, so a
+    // link passing here is never refused there as foreign.
+    if !link.starts_with(GRAPH_ORIGIN) {
+        return false;
+    }
+    let path = link.split_once('?').map_or(link, |(path, _)| path);
+    let prefix = format!("{GRAPH_ORIGIN}v1.0/me/mailfolders");
+    let Some(rest) = strip_prefix_ignore_case(path, &prefix) else {
+        return false;
+    };
+    let Some(folder) = [
+        "/messages/delta",
+        "/messages/delta()",
+        "/messages/microsoft.graph.delta",
+        "/messages/microsoft.graph.delta()",
+    ]
+    .iter()
+    .find_map(|suffix| strip_suffix_ignore_case(rest, suffix)) else {
+        return false;
+    };
+    let id = if let Some(plain) = folder.strip_prefix('/') {
+        plain
+    } else if let Some(quoted) = folder.strip_prefix("('").and_then(|f| f.strip_suffix("')")) {
+        quoted
+    } else {
+        return false;
+    };
+    is_folder_id(id)
+}
+
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        text.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
+fn strip_suffix_ignore_case<'a>(text: &'a str, suffix: &str) -> Option<&'a str> {
+    let cut = text.len().checked_sub(suffix.len())?;
+    let tail = text.get(cut..)?;
+    if tail.eq_ignore_ascii_case(suffix) {
+        text.get(..cut)
+    } else {
+        None
+    }
+}
+
+/// URL-safe base64 or a well-known name, `%3D` / `%2B` as the only escapes.
+fn is_folder_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > MAX_FOLDER_ID {
+        return false;
+    }
+    let bytes = id.as_bytes();
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            match bytes.get(i + 1..i + 3) {
+                Some(hex) if hex.eq_ignore_ascii_case(b"3d") || hex.eq_ignore_ascii_case(b"2b") => {
+                    i += 3;
+                }
+                _ => return false,
+            }
+        } else if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'+') {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fingerprint of a link, so the run remembers what it followed without
+/// keeping every link (they carry sync tokens) in memory.
+fn link_hash(link: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    link.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Why fetching one page failed.
@@ -84,8 +208,8 @@ pub enum FetchError {
     /// The body is not JSON.
     #[error("response is not JSON")]
     Parse,
-    /// Still throttled after every retry.
-    #[error("still throttled after {attempts} attempts")]
+    /// Still throttled, or still unreachable, after every retry.
+    #[error("still throttled or unreachable after {attempts} attempts")]
     Throttled {
         /// Attempts made.
         attempts: u32,
@@ -93,6 +217,12 @@ pub enum FetchError {
     /// Refused to send the token to a URL outside Microsoft Graph.
     #[error("URL outside Microsoft Graph refused")]
     ForeignUrl,
+    /// The run already spent its [`RETRY_BUDGET`].
+    #[error("retry budget of this run spent")]
+    RetryBudget,
+    /// Graph answered 401 and no new access token could be had.
+    #[error("access token could not be renewed")]
+    TokenRefresh,
 }
 
 /// Something that returns the JSON body of one delta page.
@@ -122,6 +252,15 @@ pub enum SyncError {
     /// More than [`MAX_PAGES`] pages in one run.
     #[error("too many delta pages in one run")]
     TooManyPages,
+    /// Graph sent a link that is not a mail folder delta query.
+    #[error("unexpected sync link refused")]
+    UnexpectedLink,
+    /// Graph sent a link already followed in this run.
+    #[error("Graph sent the same sync link twice")]
+    Stuck,
+    /// The deadline passed; what was applied before it is kept.
+    #[error("sync time budget spent")]
+    OutOfTime,
 }
 
 /// What one folder sync did. Counts only, no mail content.
@@ -156,12 +295,46 @@ where
     C: MailCache + ?Sized,
     S: PageSource,
 {
+    sync_folder_inner(cache, folder, source, None).await
+}
+
+/// [`sync_folder`] that stops with [`SyncError::OutOfTime`] once `deadline`
+/// has passed. The check runs before each page, so a page is never cut in
+/// half and the next run resumes after the last applied one.
+///
+/// # Errors
+///
+/// See [`SyncError`]. Pages applied before the error stay in the cache.
+pub async fn sync_folder_until<C, S>(
+    cache: &mut C,
+    folder: &str,
+    source: &mut S,
+    deadline: Instant,
+) -> Result<SyncStats, SyncError>
+where
+    C: MailCache + ?Sized,
+    S: PageSource,
+{
+    sync_folder_inner(cache, folder, source, Some(deadline)).await
+}
+
+async fn sync_folder_inner<C, S>(
+    cache: &mut C,
+    folder: &str,
+    source: &mut S,
+    deadline: Option<Instant>,
+) -> Result<SyncStats, SyncError>
+where
+    C: MailCache + ?Sized,
+    S: PageSource,
+{
     let fresh = initial_url(folder).ok_or(SyncError::UnknownFolder)?;
     let mut stats = SyncStats::default();
+    let mut followed: HashSet<u64> = HashSet::new();
     // A saved link is re-checked: the cache file is not trusted to decide
-    // where the token goes.
+    // where the token goes, nor which resource is read.
     let mut url = match cache.delta_link(folder)? {
-        Some(link) if link.starts_with(GRAPH_ORIGIN) => link,
+        Some(link) if is_delta_link(&link) => link,
         _ => {
             // An initial delta query never reports removals, so anything
             // already cached without a usable link (an interrupted first
@@ -174,7 +347,21 @@ where
         if stats.pages >= MAX_PAGES {
             return Err(SyncError::TooManyPages);
         }
-        let body = match source.fetch(&url).await {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(SyncError::OutOfTime);
+        }
+        if !followed.insert(link_hash(&url)) {
+            return Err(SyncError::Stuck);
+        }
+        // The deadline also bounds a fetch stuck in retries or waits; a
+        // dropped fetch has saved nothing.
+        let fetched = match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline.into(), source.fetch(&url))
+                .await
+                .map_err(|_| SyncError::OutOfTime)?,
+            None => source.fetch(&url).await,
+        };
+        let body = match fetched {
             Ok(body) => body,
             Err(FetchError::Http { status, code })
                 if delta::needs_full_resync(status, code.as_deref()) =>
@@ -187,12 +374,18 @@ where
                     restarted: true,
                     ..SyncStats::default()
                 };
+                followed.clear();
                 url.clone_from(&fresh);
                 continue;
             }
             Err(err) => return Err(err.into()),
         };
         let page = delta::parse_page(&body, folder)?;
+        // Checked before apply_page, which saves the link.
+        let (Next::Page(link) | Next::Done(link)) = &page.next;
+        if !is_delta_link(link) {
+            return Err(SyncError::UnexpectedLink);
+        }
         delta::apply_page(cache, folder, &page)?;
         stats.pages = stats.pages.saturating_add(1);
         for change in &page.changes {
@@ -208,42 +401,125 @@ where
     }
 }
 
+/// Gives a new access token when Graph rejects the current one (401), for
+/// example when a long sync outlives the token's hour.
+pub trait TokenSource {
+    /// A new access token, or `None` when none can be had.
+    fn fresh_token(&mut self) -> impl Future<Output = Option<String>>;
+}
+
+/// A [`TokenSource`] that never renews: a 401 ends the run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoRefresh;
+
+impl TokenSource for NoRefresh {
+    fn fresh_token(&mut self) -> impl Future<Output = Option<String>> {
+        std::future::ready(None)
+    }
+}
+
 /// Fetches delta pages from Microsoft Graph with a bearer token.
-pub struct GraphSource<S> {
+pub struct GraphSource<S, T> {
     http: reqwest::Client,
     access_token: String,
     policy: RetryPolicy,
     sleeper: S,
+    tokens: T,
+    retries_left: Cell<u32>,
+    refreshes_left: u32,
 }
 
-impl<S> fmt::Debug for GraphSource<S> {
+impl<S, T> fmt::Debug for GraphSource<S, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GraphSource")
             .field("access_token", &"<redacted>")
             .field("policy", &self.policy)
+            .field("retries_left", &self.retries_left.get())
+            .field("refreshes_left", &self.refreshes_left)
             .finish_non_exhaustive()
     }
 }
 
-impl<S: Sleeper> GraphSource<S> {
+impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
     /// A source that uses `http` (expected from [`crate::auth::http_client`],
-    /// which follows no redirect) and `access_token`.
+    /// which follows no redirect) and `access_token`, renewed through
+    /// `tokens` on a 401. It may spend [`RETRY_BUDGET`] retries and
+    /// [`MAX_TOKEN_REFRESHES`] renewals over its lifetime: build one per run.
     #[must_use]
     pub fn new(
         http: reqwest::Client,
         access_token: String,
         policy: RetryPolicy,
         sleeper: S,
+        tokens: T,
     ) -> Self {
         Self {
             http,
             access_token,
             policy,
             sleeper,
+            tokens,
+            retries_left: Cell::new(RETRY_BUDGET),
+            refreshes_left: MAX_TOKEN_REFRESHES,
         }
     }
 
+    /// [`PageSource::fetch`] without the origin check, so tests can point
+    /// it at a local server. Renews the token once on a 401.
+    async fn fetch_unchecked(&mut self, url: &str) -> Result<Value, FetchError> {
+        match self.fetch_once(url).await {
+            Err(FetchError::Http { status: 401, .. }) if self.refreshes_left > 0 => {
+                self.refreshes_left = self.refreshes_left.saturating_sub(1);
+                let token = self
+                    .tokens
+                    .fresh_token()
+                    .await
+                    .ok_or(FetchError::TokenRefresh)?;
+                self.access_token = token;
+                self.fetch_once(url).await
+            }
+            other => other,
+        }
+    }
+
+    /// One request, retried on throttling and network errors while both
+    /// the policy and the run budget allow.
+    async fn fetch_once(&self, url: &str) -> Result<Value, FetchError> {
+        // A retry is taken from the budget when the failure happens, before
+        // any wait, so a spent budget ends the fetch without sleeping first.
+        throttle::run_with_retry(
+            &self.policy,
+            &self.sleeper,
+            throttle::clock_jitter,
+            || async move {
+                match self.attempt(url).await {
+                    Err(Failure::Throttled { .. }) if !self.take_retry() => {
+                        Err(Failure::Fatal(FetchError::RetryBudget))
+                    }
+                    other => other,
+                }
+            },
+        )
+        .await
+        .map_err(|err| match err {
+            RetryError::GaveUp { attempts } => FetchError::Throttled { attempts },
+            RetryError::Fatal(err) => err,
+        })
+    }
+
+    /// Takes one retry from the run budget, if any is left.
+    fn take_retry(&self) -> bool {
+        let left = self.retries_left.get();
+        if left == 0 {
+            return false;
+        }
+        self.retries_left.set(left - 1);
+        true
+    }
+
     async fn attempt(&self, url: &str) -> Result<Value, Failure<FetchError>> {
+        // A request that did not complete (connection reset, timeout) is
+        // retried like a throttled one: the delta link is safe to replay.
         let resp = self
             .http
             .get(url)
@@ -252,7 +528,7 @@ impl<S: Sleeper> GraphSource<S> {
             .header("Prefer", format!("odata.maxpagesize={PAGE_SIZE}"))
             .send()
             .await
-            .map_err(|_| Failure::Fatal(FetchError::Network))?;
+            .map_err(|_| Failure::Throttled { retry_after: None })?;
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
@@ -266,20 +542,12 @@ impl<S: Sleeper> GraphSource<S> {
     }
 }
 
-impl<S: Sleeper> PageSource for GraphSource<S> {
+impl<S: Sleeper, T: TokenSource> PageSource for GraphSource<S, T> {
     async fn fetch(&mut self, url: &str) -> Result<Value, FetchError> {
         if !url.starts_with(GRAPH_ORIGIN) {
             return Err(FetchError::ForeignUrl);
         }
-        let this = &*self;
-        throttle::run_with_retry(&this.policy, &this.sleeper, throttle::clock_jitter, || {
-            this.attempt(url)
-        })
-        .await
-        .map_err(|err| match err {
-            RetryError::GaveUp { attempts } => FetchError::Throttled { attempts },
-            RetryError::Fatal(err) => err,
-        })
+        self.fetch_unchecked(url).await
     }
 }
 
@@ -302,7 +570,8 @@ async fn read_capped(mut resp: reqwest::Response, limit: usize) -> Result<Vec<u8
 /// Turns one HTTP answer into a page, a retry, or an error.
 ///
 /// Any status outside 2xx is an error, redirects included: the client
-/// follows none, so a 3xx never sends the token anywhere.
+/// follows none, so a 3xx never sends the token anywhere. A 2xx whose body
+/// was cut off by the network is retried; an oversized one is not.
 fn classify(
     status: u16,
     retry_after: Option<std::time::Duration>,
@@ -315,7 +584,10 @@ fn classify(
         let code = body.ok().and_then(|bytes| error_code(&bytes));
         return Err(Failure::Fatal(FetchError::Http { status, code }));
     }
-    let bytes = body.map_err(Failure::Fatal)?;
+    let bytes = body.map_err(|err| match err {
+        FetchError::Network => Failure::Throttled { retry_after: None },
+        other => Failure::Fatal(other),
+    })?;
     serde_json::from_slice(&bytes).map_err(|_| Failure::Fatal(FetchError::Parse))
 }
 
@@ -540,6 +812,7 @@ mod tests {
             "token".to_owned(),
             RetryPolicy::default(),
             throttle::TokioSleeper,
+            NoRefresh,
         );
         for url in [
             "https://evil.example/x",
@@ -586,6 +859,11 @@ mod tests {
             classify(200, None, Err(FetchError::TooLarge)),
             Err(Failure::Fatal(FetchError::TooLarge))
         ));
+        // A body cut off by the network is worth another try.
+        assert!(matches!(
+            classify(200, None, Err(FetchError::Network)),
+            Err(Failure::Throttled { retry_after: None })
+        ));
         assert!(matches!(
             classify(200, None, Ok(br#"{"value":[]}"#.to_vec())),
             Ok(value) if value["value"].is_array()
@@ -613,5 +891,275 @@ mod tests {
             let message = err.to_string();
             assert!(!message.contains("http"), "{message}");
         }
+    }
+
+    #[test]
+    fn delta_link_accepts_mail_folder_delta_queries() {
+        let id = "AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgAuAAAD-_x%3D";
+        for good in [
+            link("x=1"),
+            format!("{GRAPH_ORIGIN}v1.0/me/mailFolders/{id}/messages/delta?$deltatoken=a%2Fb"),
+            format!(
+                "{GRAPH_ORIGIN}v1.0/me/MAILFOLDERS('inbox')/messages/microsoft.graph.delta()?$skiptoken=z"
+            ),
+            format!("{GRAPH_ORIGIN}v1.0/me/mailFolders/inbox/messages/delta()"),
+            initial_url("inbox").unwrap_or_default(),
+        ] {
+            assert!(is_delta_link(&good), "{good}");
+        }
+    }
+
+    #[test]
+    fn delta_link_refuses_other_resources() {
+        let base = format!("{GRAPH_ORIGIN}v1.0/me/mailFolders");
+        for bad in [
+            String::new(),
+            "HTTPS://GRAPH.MICROSOFT.COM/v1.0/me/mailFolders/inbox/messages/delta".to_owned(),
+            "https://evil.example/v1.0/me/mailFolders/inbox/messages/delta".to_owned(),
+            format!("{GRAPH_ORIGIN}v1.0/me/messages/delta"),
+            format!("{GRAPH_ORIGIN}beta/me/mailFolders/inbox/messages/delta"),
+            format!("{GRAPH_ORIGIN}v1.0/users/x/mailFolders/inbox/messages/delta"),
+            format!("{base}/inbox/messages"),
+            format!("{base}/inbox/messages/m1"),
+            format!("{base}/inbox/childFolders/delta"),
+            format!("{base}//messages/delta"),
+            format!("{base}/a/b/messages/delta"),
+            format!("{base}/../messages/delta"),
+            format!("{base}/in%2Fbox/messages/delta"),
+            format!("{base}/in%2ebox/messages/delta"),
+            format!("{base}/inbox%/messages/delta"),
+            format!("{base}('inbox/messages/delta"),
+            format!("{base}/inbox/messages/delta/extra"),
+            format!("{base}/inbox/messages/delta?x=1#frag"),
+            format!("{base}/inbox/messages/delta?x=a b"),
+            format!("{base}/inbox/messages/delta?x=\\"),
+            format!("{base}/inbox/messages/d\u{e9}lta"),
+            format!("{base}/{}/messages/delta", "a".repeat(MAX_FOLDER_ID + 1)),
+        ] {
+            assert!(!is_delta_link(&bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_link_to_another_resource_starts_over() -> Result<(), SyncError> {
+        let mut cache = MemoryCache::new();
+        cache.upsert_message(meta("ghost", "inbox"))?;
+        cache.set_delta_link("inbox", &format!("{GRAPH_ORIGIN}v1.0/me/messages?x=1"))?;
+        let mut source = Script::new(vec![Ok(page(&[], None, Some("delta=1")))]);
+        sync_folder(&mut cache, "inbox", &mut source).await?;
+        assert_eq!(source.asked, vec![initial_url("inbox").unwrap_or_default()]);
+        assert!(cache.message("ghost")?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn page_link_to_another_resource_is_refused_and_not_saved() -> Result<(), SyncError> {
+        let mut cache = MemoryCache::new();
+        cache.set_delta_link("inbox", &link("delta=1"))?;
+        let mut body = page(&["m1"], None, None);
+        body["@odata.nextLink"] = json!(format!("{GRAPH_ORIGIN}v1.0/me/messages?skip=1"));
+        let mut source = Script::new(vec![Ok(body)]);
+        let result = sync_folder(&mut cache, "inbox", &mut source).await;
+        assert_eq!(result, Err(SyncError::UnexpectedLink));
+        assert_eq!(cache.delta_link("inbox")?, Some(link("delta=1")));
+        assert!(cache.message("m1")?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn repeated_link_stops_the_run() -> Result<(), SyncError> {
+        let mut cache = MemoryCache::new();
+        let mut source = Script::new(vec![
+            Ok(page(&["m1"], Some("skip=1"), None)),
+            Ok(page(&["m2"], Some("skip=1"), None)),
+            Ok(page(&["m3"], None, Some("delta=1"))),
+        ]);
+        let result = sync_folder(&mut cache, "inbox", &mut source).await;
+        assert_eq!(result, Err(SyncError::Stuck));
+        assert_eq!(source.asked.len(), 2);
+        // What was applied is kept, so the next run resumes.
+        assert!(cache.message("m2")?.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn past_deadline_fetches_nothing() {
+        let mut cache = MemoryCache::new();
+        let mut source = Script::new(vec![Ok(page(&[], None, Some("delta=1")))]);
+        let result = sync_folder_until(&mut cache, "inbox", &mut source, Instant::now()).await;
+        assert_eq!(result, Err(SyncError::OutOfTime));
+        assert!(source.asked.is_empty());
+    }
+
+    #[tokio::test]
+    async fn future_deadline_lets_the_sync_finish() -> Result<(), SyncError> {
+        let mut cache = MemoryCache::new();
+        let mut source = Script::new(vec![Ok(page(&["m1"], None, Some("delta=1")))]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let stats = sync_folder_until(&mut cache, "inbox", &mut source, deadline).await?;
+        assert_eq!(stats.upserts, 1);
+        Ok(())
+    }
+
+    /// A source whose fetch never ends, like one stuck in long waits.
+    struct Hang;
+
+    impl PageSource for Hang {
+        async fn fetch(&mut self, _: &str) -> Result<Value, FetchError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn deadline_cuts_a_fetch_that_hangs() {
+        let mut cache = MemoryCache::new();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let result = sync_folder_until(&mut cache, "inbox", &mut Hang, deadline).await;
+        assert_eq!(result, Err(SyncError::OutOfTime));
+        assert_eq!(cache.delta_link("inbox"), Ok(None));
+    }
+
+    /// Sleeps for no time, so retry tests run instantly.
+    struct NoSleep;
+
+    impl Sleeper for NoSleep {
+        fn sleep(&self, _: Duration) -> impl Future<Output = ()> {
+            std::future::ready(())
+        }
+    }
+
+    /// Hands out the given tokens, last first.
+    struct Tokens(Vec<String>);
+
+    impl TokenSource for Tokens {
+        fn fresh_token(&mut self) -> impl Future<Output = Option<String>> {
+            std::future::ready(self.0.pop())
+        }
+    }
+
+    fn reply(status: &str, body: &str) -> Option<String> {
+        Some(format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+    }
+
+    type Served = tokio::task::JoinHandle<std::io::Result<Vec<String>>>;
+
+    /// A one-connection-per-reply HTTP server on 127.0.0.1. `None` drops
+    /// the connection unanswered. The handle yields the bearer tokens seen.
+    async fn serve(replies: Vec<Option<String>>) -> std::io::Result<(String, Served)> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/delta", listener.local_addr()?);
+        let handle = tokio::spawn(async move {
+            let mut tokens = Vec::new();
+            for answer in replies {
+                let (mut stream, _) = listener.accept().await?;
+                let mut request = Vec::new();
+                let mut buf = [0_u8; 1024];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut buf).await?;
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(buf.get(..read).unwrap_or_default());
+                }
+                let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+                if let Some(token) = text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("authorization: bearer "))
+                {
+                    tokens.push(token.to_owned());
+                }
+                if let Some(answer) = answer {
+                    stream.write_all(answer.as_bytes()).await?;
+                    stream.shutdown().await?;
+                }
+            }
+            Ok(tokens)
+        });
+        Ok((url, handle))
+    }
+
+    fn local_source<T: TokenSource>(tokens: T) -> Result<GraphSource<NoSleep, T>, reqwest::Error> {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        Ok(GraphSource::new(
+            http,
+            "old".to_owned(),
+            RetryPolicy::default(),
+            NoSleep,
+            tokens,
+        ))
+    }
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[tokio::test]
+    async fn token_is_renewed_once_on_401() -> TestResult {
+        let (url, served) = serve(vec![
+            reply("401 Unauthorized", "{}"),
+            reply("200 OK", r#"{"value":[]}"#),
+        ])
+        .await?;
+        let mut source = local_source(Tokens(vec!["new".to_owned()]))?;
+        let body = source.fetch_unchecked(&url).await?;
+        assert!(body["value"].is_array());
+        assert_eq!(served.await??, vec!["old", "new"]);
+        assert!(!format!("{source:?}").contains("new"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_renewal_is_reported() -> TestResult {
+        let (url, served) = serve(vec![reply("401 Unauthorized", "{}")]).await?;
+        let mut source = local_source(NoRefresh)?;
+        assert_eq!(
+            source.fetch_unchecked(&url).await,
+            Err(FetchError::TokenRefresh)
+        );
+        served.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn renewed_token_rejected_again_ends_the_fetch() -> TestResult {
+        let (url, served) = serve(vec![
+            reply("401 Unauthorized", "{}"),
+            reply("401 Unauthorized", "{}"),
+        ])
+        .await?;
+        let mut source = local_source(Tokens(vec!["new".to_owned()]))?;
+        assert!(matches!(
+            source.fetch_unchecked(&url).await,
+            Err(FetchError::Http { status: 401, .. })
+        ));
+        assert_eq!(served.await??.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropped_connection_is_retried() -> TestResult {
+        let (url, served) = serve(vec![None, reply("200 OK", r#"{"value":[]}"#)]).await?;
+        let mut source = local_source(NoRefresh)?;
+        assert!(source.fetch_unchecked(&url).await.is_ok());
+        served.await??;
+        assert_eq!(source.retries_left.get(), RETRY_BUDGET - 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn spent_retry_budget_stops_retrying() -> TestResult {
+        let (url, served) = serve(vec![reply("503 Service Unavailable", "{}")]).await?;
+        let mut source = local_source(NoRefresh)?;
+        source.retries_left.set(0);
+        assert_eq!(
+            source.fetch_unchecked(&url).await,
+            Err(FetchError::RetryBudget)
+        );
+        assert_eq!(served.await??.len(), 1);
+        Ok(())
     }
 }
