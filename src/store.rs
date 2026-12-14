@@ -5,6 +5,7 @@
 //! duration of one command and are never written anywhere.
 
 use crate::jwt::is_valid_account_id;
+use crate::secret::{Secret, wipe_bytes};
 
 /// Service name under which TriMail entries are filed in the keyring.
 pub const KEYRING_SERVICE: &str = "trimail";
@@ -53,7 +54,7 @@ pub trait TokenStore {
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
-    fn load(&self, account_id: &str) -> Result<Option<String>, StoreError>;
+    fn load(&self, account_id: &str) -> Result<Option<Secret>, StoreError>;
 
     /// Deletes the refresh token of an account. Deleting a missing entry is
     /// not an error.
@@ -84,7 +85,7 @@ impl TokenStore for KeyringStore {
             .map_err(map_error)
     }
 
-    fn load(&self, account_id: &str) -> Result<Option<String>, StoreError> {
+    fn load(&self, account_id: &str) -> Result<Option<Secret>, StoreError> {
         match Self::entry(account_id)?.get_secret() {
             Ok(bytes) => decode_token(bytes).map(Some),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -113,9 +114,13 @@ pub fn entry_name(account_id: &str) -> Result<String, StoreError> {
 }
 
 /// Decodes a stored token, rejecting bytes that are not UTF-8 without
-/// echoing them back.
-fn decode_token(bytes: Vec<u8>) -> Result<String, StoreError> {
-    String::from_utf8(bytes).map_err(|_| StoreError::Corrupt)
+/// echoing them back. The bytes are moved into the [`Secret`], not copied;
+/// rejected bytes are wiped before they are dropped.
+fn decode_token(bytes: Vec<u8>) -> Result<Secret, StoreError> {
+    String::from_utf8(bytes).map(Secret::new).map_err(|err| {
+        wipe_bytes(&mut err.into_bytes());
+        StoreError::Corrupt
+    })
 }
 
 /// Maps a keyring error to [`StoreError`], dropping any payload: some
@@ -139,6 +144,7 @@ pub mod fake {
     use std::collections::HashMap;
 
     use super::{StoreError, TokenStore, entry_name};
+    use crate::secret::Secret;
 
     #[derive(Default)]
     pub struct MemoryStore {
@@ -154,9 +160,13 @@ pub mod fake {
             Ok(())
         }
 
-        fn load(&self, account_id: &str) -> Result<Option<String>, StoreError> {
+        fn load(&self, account_id: &str) -> Result<Option<Secret>, StoreError> {
             let key = entry_name(account_id)?;
-            Ok(self.entries.borrow().get(&key).cloned())
+            Ok(self
+                .entries
+                .borrow()
+                .get(&key)
+                .map(|t| Secret::from(t.as_str())))
         }
 
         fn delete(&self, account_id: &str) -> Result<(), StoreError> {
@@ -199,7 +209,10 @@ mod tests {
 
     #[test]
     fn decode_token_accepts_utf8_and_rejects_garbage() {
-        assert_eq!(decode_token(b"M.C5_rt".to_vec()), Ok("M.C5_rt".to_owned()));
+        assert_eq!(
+            decode_token(b"M.C5_rt".to_vec()),
+            Ok(Secret::from("M.C5_rt"))
+        );
         assert_eq!(
             decode_token(vec![0xff, 0xfe, 0x00]),
             Err(StoreError::Corrupt)
@@ -212,7 +225,7 @@ mod tests {
         assert_eq!(store.load("acc"), Ok(None));
         assert_eq!(store.save("acc", "rt-1"), Ok(()));
         assert_eq!(store.save("acc", "rt-2"), Ok(()));
-        assert_eq!(store.load("acc"), Ok(Some("rt-2".to_owned())));
+        assert_eq!(store.load("acc"), Ok(Some(Secret::from("rt-2"))));
         assert_eq!(store.delete("acc"), Ok(()));
         assert_eq!(store.delete("acc"), Ok(()));
         assert_eq!(store.load("acc"), Ok(None));

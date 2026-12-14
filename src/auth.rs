@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::jwt::{self, IdTokenError};
 use crate::loopback::{Listener, LoopbackError};
+use crate::secret::Secret;
 use crate::{AUTHORITY, ClientId, SCOPES};
 
 /// Upper bound on how long the device code flow waits for the user.
@@ -85,9 +86,9 @@ pub struct Tokens {
     /// Stable account identifier taken from the validated ID token.
     pub account_id: String,
     /// Long-lived refresh token, to be stored in the keyring.
-    pub refresh_token: String,
+    pub refresh_token: Secret,
     /// Short-lived access token for Microsoft Graph.
-    pub access_token: String,
+    pub access_token: Secret,
 }
 
 impl fmt::Debug for Tokens {
@@ -104,9 +105,9 @@ impl fmt::Debug for Tokens {
 /// a new refresh token that replaces the stored one.
 pub struct Refreshed {
     /// Short-lived access token for Microsoft Graph.
-    pub access_token: String,
+    pub access_token: Secret,
     /// Rotated refresh token, if one was returned.
-    pub refresh_token: Option<String>,
+    pub refresh_token: Option<Secret>,
 }
 
 impl fmt::Debug for Refreshed {
@@ -303,8 +304,8 @@ fn tokens_from(resp: &GraphTokenResponse, client_id: &ClientId) -> Result<Tokens
         .clone();
     Ok(Tokens {
         account_id,
-        refresh_token,
-        access_token: resp.access_token().secret().clone(),
+        refresh_token: Secret::new(refresh_token),
+        access_token: Secret::new(resp.access_token().secret().clone()),
     })
 }
 
@@ -439,10 +440,11 @@ pub async fn login_pkce(
         .add_extra_param("prompt", "select_account")
         .url();
     on_url(url.as_str());
-    let expected_state = state.secret().clone();
+    let expected_state = Secret::new(state.secret().clone());
+    drop(state);
     // The listener blocks; keep it off the async worker threads.
     let code = tokio::task::spawn_blocking(move || {
-        loopback.wait_for_code(&expected_state, BROWSER_MAX_WAIT)
+        loopback.wait_for_code(expected_state.reveal(), BROWSER_MAX_WAIT)
     })
     .await
     .map_err(|_| AuthError::Protocol)??;
@@ -501,10 +503,10 @@ pub async fn login_device_code(
 ///
 /// Returns [`AuthError::SessionExpired`] when the refresh token is no longer
 /// valid, or another [`AuthError`] on network or protocol failure.
-pub async fn refresh(client_id: &ClientId, refresh_token: &str) -> Result<Refreshed, AuthError> {
+pub async fn refresh(client_id: &ClientId, refresh_token: &Secret) -> Result<Refreshed, AuthError> {
     let client = oauth_client(client_id)?;
     let http = CappedClient::new(http_client()?);
-    let token = RefreshToken::new(refresh_token.to_owned());
+    let token = RefreshToken::new(refresh_token.reveal().to_owned());
     let resp = client
         .exchange_refresh_token(&token)
         .add_scopes(scopes())
@@ -512,8 +514,10 @@ pub async fn refresh(client_id: &ClientId, refresh_token: &str) -> Result<Refres
         .await
         .map_err(map_request_error)?;
     Ok(Refreshed {
-        access_token: resp.access_token().secret().clone(),
-        refresh_token: resp.refresh_token().map(|t| t.secret().clone()),
+        access_token: Secret::new(resp.access_token().secret().clone()),
+        refresh_token: resp
+            .refresh_token()
+            .map(|t| Secret::new(t.secret().clone())),
     })
 }
 

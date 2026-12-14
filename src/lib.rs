@@ -16,6 +16,7 @@ pub mod delta;
 pub mod jwt;
 pub mod loopback;
 pub mod queue;
+pub mod secret;
 pub mod sqlite_cache;
 pub mod store;
 pub mod sync;
