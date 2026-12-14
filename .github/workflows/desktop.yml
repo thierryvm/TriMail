@@ -1,7 +1,8 @@
 name: Appli Windows
 
-# Builds the double-click app (Tauri, NSIS installer). On a tag `app-v*`,
-# the installer is published as a GitHub release, ready to download.
+# Builds the double-click app (Tauri, NSIS installer). A manual run
+# ("Run workflow") or a tag `app-v*` publishes the installer as a GitHub
+# release, ready to download.
 
 on:
   push:
@@ -50,13 +51,13 @@ jobs:
         run: cargo clippy -p trimail-desktop --locked -- -D warnings
 
       - name: Build installer
-        if: ${{ !startsWith(github.ref, 'refs/tags/app-v') }}
+        if: ${{ github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/app-v') }}
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         with:
           projectPath: apps/desktop
 
       - name: Build and publish release
-        if: ${{ startsWith(github.ref, 'refs/tags/app-v') }}
+        if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/app-v') }}
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
