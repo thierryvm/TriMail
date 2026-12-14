@@ -7,6 +7,8 @@
 //! logged here, and every token-bearing type has a redacted `Debug`.
 
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,10 +18,11 @@ use oauth2::basic::{
 };
 use oauth2::url::Url;
 use oauth2::{
-    AuthType, AuthUrl, Client, ClientId as OAuthClientId, CsrfToken, DeviceAuthorizationUrl,
-    EndpointNotSet, EndpointSet, ErrorResponseType, ExtraTokenFields, PkceCodeChallenge,
-    RedirectUrl, RefreshToken, RequestTokenError, Scope, StandardDeviceAuthorizationResponse,
-    StandardErrorResponse, StandardRevocableToken, StandardTokenResponse, TokenResponse, TokenUrl,
+    AsyncHttpClient, AuthType, AuthUrl, Client, ClientId as OAuthClientId, CsrfToken,
+    DeviceAuthorizationUrl, EndpointNotSet, EndpointSet, ErrorResponseType, ExtraTokenFields,
+    HttpRequest, HttpResponse, PkceCodeChallenge, RedirectUrl, RefreshToken, RequestTokenError,
+    Scope, StandardDeviceAuthorizationResponse, StandardErrorResponse, StandardRevocableToken,
+    StandardTokenResponse, TokenResponse, TokenUrl,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +38,11 @@ const BROWSER_MAX_WAIT: Duration = Duration::from_secs(300);
 
 /// Timeout of every HTTP request made to Microsoft.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Largest body accepted from the token and device code endpoints. A
+/// real answer (access, refresh and ID tokens) is a few kilobytes; the cap
+/// keeps a broken or hostile server from filling memory.
+const MAX_TOKEN_BODY: usize = 64 * 1024;
 
 /// Hosts allowed to appear as the device code verification address.
 const TRUSTED_VERIFICATION_DOMAINS: [&str; 3] =
@@ -140,6 +148,9 @@ pub enum AuthError {
         /// Numeric AADSTS code, when Microsoft gave one.
         aadsts: Option<u32>,
     },
+    /// Microsoft's answer was larger than any real token response.
+    #[error("réponse de Microsoft anormalement volumineuse ; connexion annulée")]
+    ResponseTooLarge,
     /// The loopback redirect failed.
     #[error(transparent)]
     Loopback(#[from] LoopbackError),
@@ -180,6 +191,76 @@ pub fn http_client() -> Result<reqwest::Client, AuthError> {
         .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(|_| AuthError::Network)
+}
+
+/// Why one HTTP exchange with the token endpoint failed.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenHttpError {
+    /// The request could not be sent or the answer could not be read.
+    #[error("network error")]
+    Network,
+    /// The answer is larger than [`MAX_TOKEN_BODY`].
+    #[error("response too large")]
+    TooLarge,
+}
+
+/// HTTP client handed to the `oauth2` crate. It reads at most `limit`
+/// bytes of each answer, where the crate's own reqwest client would read
+/// the whole body whatever its size.
+struct CappedClient {
+    http: reqwest::Client,
+    limit: usize,
+}
+
+impl CappedClient {
+    fn new(http: reqwest::Client) -> Self {
+        Self {
+            http,
+            limit: MAX_TOKEN_BODY,
+        }
+    }
+}
+
+impl<'c> AsyncHttpClient<'c> for CappedClient {
+    type Error = TokenHttpError;
+    type Future = Pin<Box<dyn Future<Output = Result<HttpResponse, Self::Error>> + Send + 'c>>;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        Box::pin(async move {
+            let request =
+                reqwest::Request::try_from(request).map_err(|_| TokenHttpError::Network)?;
+            let resp = self
+                .http
+                .execute(request)
+                .await
+                .map_err(|_| TokenHttpError::Network)?;
+            let mut builder = oauth2::http::Response::builder().status(resp.status());
+            for (name, value) in resp.headers() {
+                builder = builder.header(name, value);
+            }
+            let body = read_body_capped(resp, self.limit).await?;
+            builder.body(body).map_err(|_| TokenHttpError::Network)
+        })
+    }
+}
+
+/// Reads at most `limit` bytes, chunk by chunk, so an oversized answer is
+/// dropped before it is held in memory, whatever length was announced.
+async fn read_body_capped(
+    mut resp: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, TokenHttpError> {
+    if resp.content_length().is_some_and(|len| len > limit as u64) {
+        return Err(TokenHttpError::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| TokenHttpError::Network)? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(TokenHttpError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn oauth_client(client_id: &ClientId) -> Result<GraphClient, AuthError> {
@@ -227,9 +308,10 @@ fn tokens_from(resp: &GraphTokenResponse, client_id: &ClientId) -> Result<Tokens
     })
 }
 
-fn map_request_error<RE, T>(err: RequestTokenError<RE, StandardErrorResponse<T>>) -> AuthError
+fn map_request_error<T>(
+    err: RequestTokenError<TokenHttpError, StandardErrorResponse<T>>,
+) -> AuthError
 where
-    RE: std::error::Error + 'static,
     T: ErrorResponseType + std::fmt::Display,
 {
     match err {
@@ -241,7 +323,8 @@ where
             let aadsts = resp.error_description().and_then(|d| aadsts_code(d));
             classify(&code, aadsts)
         }
-        RequestTokenError::Request(_) => AuthError::Network,
+        RequestTokenError::Request(TokenHttpError::TooLarge) => AuthError::ResponseTooLarge,
+        RequestTokenError::Request(TokenHttpError::Network) => AuthError::Network,
         RequestTokenError::Parse(_, _) | RequestTokenError::Other(_) => AuthError::Protocol,
     }
 }
@@ -363,7 +446,7 @@ pub async fn login_pkce(
     })
     .await
     .map_err(|_| AuthError::Protocol)??;
-    let http = http_client()?;
+    let http = CappedClient::new(http_client()?);
     let resp = client
         .exchange_code(code)
         .set_pkce_verifier(verifier)
@@ -387,7 +470,7 @@ pub async fn login_device_code(
     on_code: impl FnOnce(&str, &str),
 ) -> Result<Tokens, AuthError> {
     let client = oauth_client(client_id)?;
-    let http = http_client()?;
+    let http = CappedClient::new(http_client()?);
     let details: StandardDeviceAuthorizationResponse = client
         .exchange_device_code()
         .add_scopes(scopes())
@@ -420,7 +503,7 @@ pub async fn login_device_code(
 /// valid, or another [`AuthError`] on network or protocol failure.
 pub async fn refresh(client_id: &ClientId, refresh_token: &str) -> Result<Refreshed, AuthError> {
     let client = oauth_client(client_id)?;
-    let http = http_client()?;
+    let http = CappedClient::new(http_client()?);
     let token = RefreshToken::new(refresh_token.to_owned());
     let resp = client
         .exchange_refresh_token(&token)
@@ -469,7 +552,7 @@ mod tests {
     fn server_errors_are_classified() {
         let body = r#"{"error":"invalid_grant","error_description":"AADSTS70000: expired"}"#;
         let resp: BasicErrorResponse = serde_json::from_str(body).unwrap();
-        let err = map_request_error(RequestTokenError::<std::io::Error, _>::ServerResponse(resp));
+        let err = map_request_error(RequestTokenError::<TokenHttpError, _>::ServerResponse(resp));
         assert!(matches!(
             err,
             AuthError::SessionExpired {
@@ -479,17 +562,17 @@ mod tests {
 
         let body = r#"{"error":"authorization_declined"}"#;
         let resp: DeviceCodeErrorResponse = serde_json::from_str(body).unwrap();
-        let err = map_request_error(RequestTokenError::<std::io::Error, _>::ServerResponse(resp));
+        let err = map_request_error(RequestTokenError::<TokenHttpError, _>::ServerResponse(resp));
         assert!(matches!(err, AuthError::Denied));
 
         let body = r#"{"error":"expired_token"}"#;
         let resp: DeviceCodeErrorResponse = serde_json::from_str(body).unwrap();
-        let err = map_request_error(RequestTokenError::<std::io::Error, _>::ServerResponse(resp));
+        let err = map_request_error(RequestTokenError::<TokenHttpError, _>::ServerResponse(resp));
         assert!(matches!(err, AuthError::DeviceCodeExpired));
 
         let body = r#"{"error":"invalid_client","error_description":"AADSTS700016: x"}"#;
         let resp: BasicErrorResponse = serde_json::from_str(body).unwrap();
-        let err = map_request_error(RequestTokenError::<std::io::Error, _>::ServerResponse(resp));
+        let err = map_request_error(RequestTokenError::<TokenHttpError, _>::ServerResponse(resp));
         assert!(matches!(
             err,
             AuthError::Rejected {
@@ -502,7 +585,7 @@ mod tests {
     fn error_messages_never_contain_the_description() {
         let body = r#"{"error":"invalid_grant","error_description":"AADSTS70000: secret-detail"}"#;
         let resp: BasicErrorResponse = serde_json::from_str(body).unwrap();
-        let err = map_request_error(RequestTokenError::<std::io::Error, _>::ServerResponse(resp));
+        let err = map_request_error(RequestTokenError::<TokenHttpError, _>::ServerResponse(resp));
         let shown = err.to_string();
         assert!(shown.contains("AADSTS70000"));
         assert!(!shown.contains("secret-detail"));
@@ -556,5 +639,101 @@ mod tests {
         ] {
             assert!(!is_valid_user_code(bad), "{bad:?}");
         }
+    }
+
+    /// Serves one raw HTTP answer on 127.0.0.1 and returns its address.
+    async fn serve_once(answer: String) -> std::io::Result<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/token", listener.local_addr()?);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 1024];
+            while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                let read = stream.read(&mut buf).await?;
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(buf.get(..read).unwrap_or_default());
+            }
+            // The client may hang up early on an oversized answer.
+            let _ = stream.write_all(answer.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            Ok::<(), std::io::Error>(())
+        });
+        Ok(url)
+    }
+
+    fn local_capped(limit: usize) -> CappedClient {
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        CappedClient { http, limit }
+    }
+
+    fn post(url: &str) -> HttpRequest {
+        oauth2::http::Request::builder()
+            .method("POST")
+            .uri(url)
+            .body(b"grant_type=x".to_vec())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn small_answer_is_passed_through() {
+        let body = r#"{"access_token":"a"}"#;
+        let url = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await
+        .unwrap();
+        let resp = local_capped(64).call(post(&url)).await.unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.body(), body.as_bytes());
+        assert_eq!(
+            resp.headers().get("content-type").unwrap(),
+            "application/json"
+        );
+    }
+
+    #[tokio::test]
+    async fn announced_oversized_answer_is_refused() {
+        let body = "x".repeat(100);
+        let url = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ))
+        .await
+        .unwrap();
+        let err = local_capped(64).call(post(&url)).await.unwrap_err();
+        assert!(matches!(err, TokenHttpError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn unannounced_oversized_answer_is_refused() {
+        // Chunked: no Content-Length, so only the running count can stop it.
+        let chunk = "y".repeat(40);
+        let url = serve_once(format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n28\r\n{chunk}\r\n28\r\n{chunk}\r\n0\r\n\r\n"
+        ))
+        .await
+        .unwrap();
+        let err = local_capped(64).call(post(&url)).await.unwrap_err();
+        assert!(matches!(err, TokenHttpError::TooLarge));
+    }
+
+    #[test]
+    fn oversized_answer_maps_to_its_own_error() {
+        let err = map_request_error::<oauth2::basic::BasicErrorResponseType>(
+            RequestTokenError::Request(TokenHttpError::TooLarge),
+        );
+        assert!(matches!(err, AuthError::ResponseTooLarge));
+        let err = map_request_error::<oauth2::basic::BasicErrorResponseType>(
+            RequestTokenError::Request(TokenHttpError::Network),
+        );
+        assert!(matches!(err, AuthError::Network));
     }
 }
