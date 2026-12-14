@@ -526,7 +526,13 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
             .get(url)
             .bearer_auth(self.access_token.reveal())
             .header(reqwest::header::ACCEPT, "application/json")
-            .header("Prefer", format!("odata.maxpagesize={PAGE_SIZE}"))
+            .header(
+                "Prefer",
+                format!(
+                    "odata.maxpagesize={PAGE_SIZE}, {}",
+                    crate::graph_actions::IMMUTABLE_IDS
+                ),
+            )
             .send()
             .await
             .map_err(|_| Failure::Throttled { retry_after: None })?;

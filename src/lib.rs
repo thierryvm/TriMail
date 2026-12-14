@@ -5,7 +5,8 @@
 //! storage in [`store`], the account list in [`accounts`]. The local cache
 //! lives in [`cache`] (on disk in [`sqlite_cache`]), Graph delta parsing in
 //! [`delta`] and the sync loop in [`sync`], the action queue in [`queue`]
-//! and the throttling policy in [`throttle`].
+//! (sent to Graph by [`graph_actions`]) and the throttling policy in
+//! [`throttle`].
 
 use std::fmt;
 
@@ -13,6 +14,7 @@ pub mod accounts;
 pub mod auth;
 pub mod cache;
 pub mod delta;
+pub mod graph_actions;
 pub mod jwt;
 pub mod loopback;
 pub mod queue;
