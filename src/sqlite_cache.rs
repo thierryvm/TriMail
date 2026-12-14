@@ -19,7 +19,9 @@ const CACHE_DIR: &str = "cache";
 const MAX_PROVIDER_LEN: usize = 16;
 
 /// Bumped on every incompatible schema change; an older file is rebuilt.
-const SCHEMA_VERSION: i64 = 1;
+///
+/// Version 2: message ids are Graph immutable ids (ADR 0011).
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE messages (
