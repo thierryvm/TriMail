@@ -42,4 +42,4 @@ Chaque choix d'architecture a son ADR dans [`docs/adr/`](docs/adr/).
 
 - `crates/trimail-core` : le cœur (Microsoft Graph, cache, file d'actions). Aucune interface.
 - `crates/trimail-cli` : la ligne de commande, un simple client du cœur.
-- L'appli à double-cliquer (Tauri) arrivera dans `apps/desktop` (ADR 0003).
+- `apps/desktop` : l'appli à double-cliquer (Tauri 2, React, Tailwind). L'installeur Windows est construit par GitHub (workflow « Appli Windows »).

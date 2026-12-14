@@ -111,6 +111,10 @@ fn link(page: &Value, key: &str) -> Result<Option<String>, DeltaError> {
     }
 }
 
+/// Recipients kept per message: enough to learn who Thierry writes to,
+/// without storing whole mailing lists.
+const MAX_RECIPIENTS: usize = 20;
+
 fn text(item: &Value, key: &str) -> Option<String> {
     item.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -124,11 +128,30 @@ fn parse_item(item: &Value, folder_id: &str) -> Result<Change, DeltaError> {
         .pointer("/from/emailAddress/address")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let from_name = item
+        .pointer("/from/emailAddress/name")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let to = item
+        .get("toRecipients")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|r| r.pointer("/emailAddress/address").and_then(Value::as_str))
+                .take(MAX_RECIPIENTS)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let other = item.get("inferenceClassification").and_then(Value::as_str) == Some("other");
     let flagged = item.pointer("/flag/flagStatus").and_then(Value::as_str) == Some("flagged");
     Ok(Change::Upsert(MessageMeta {
         id,
         folder_id: folder_id.to_owned(),
         from,
+        from_name,
+        to,
+        other,
         subject: text(item, "subject"),
         received: text(item, "receivedDateTime"),
         is_read: item.get("isRead").and_then(Value::as_bool).unwrap_or(false),
@@ -197,7 +220,12 @@ mod tests {
                     "subject": "Hello",
                     "receivedDateTime": "2026-11-30T08:00:00Z",
                     "isRead": true,
-                    "from": { "emailAddress": { "address": "a@example.com" } },
+                    "from": { "emailAddress": { "address": "a@example.com", "name": "Alice" } },
+                    "toRecipients": [
+                        { "emailAddress": { "address": "me@example.com" } },
+                        { "emailAddress": { "name": "no address" } }
+                    ],
+                    "inferenceClassification": "other",
                     "flag": { "flagStatus": "flagged" }
                 },
                 { "id": "m2" },
@@ -212,6 +240,9 @@ mod tests {
             return Err(DeltaError::Malformed);
         };
         assert_eq!(first.from.as_deref(), Some("a@example.com"));
+        assert_eq!(first.from_name.as_deref(), Some("Alice"));
+        assert_eq!(first.to, vec!["me@example.com".to_owned()]);
+        assert!(first.other);
         assert!(first.is_read && first.flagged);
         let Change::Upsert(second) = &parsed.changes[1] else {
             return Err(DeltaError::Malformed);

@@ -26,6 +26,13 @@ pub struct MessageMeta {
     pub folder_id: String,
     /// Sender address, when Graph gives one.
     pub from: Option<String>,
+    /// Sender display name, when Graph gives one.
+    pub from_name: Option<String>,
+    /// Recipient addresses (`toRecipients`), used to learn who Thierry
+    /// writes to from the sent items.
+    pub to: Vec<String>,
+    /// Outlook put the message in "Other" rather than "Focused".
+    pub other: bool,
     /// Subject line, when Graph gives one.
     pub subject: Option<String>,
     /// `receivedDateTime` as sent by Graph (ISO 8601, UTC).
@@ -50,6 +57,9 @@ impl fmt::Debug for MessageMeta {
             .field("id", &self.id)
             .field("folder_id", &self.folder_id)
             .field("from", &redacted(self.from.as_ref()))
+            .field("from_name", &redacted(self.from_name.as_ref()))
+            .field("to", &self.to.len())
+            .field("other", &self.other)
             .field("subject", &redacted(self.subject.as_ref()))
             .field("received", &self.received)
             .field("is_read", &self.is_read)
@@ -95,6 +105,13 @@ pub trait MailCache {
     ///
     /// [`CacheError::Storage`] when the backend fails.
     fn message(&self, id: &str) -> Result<Option<MessageMeta>, CacheError>;
+
+    /// Every cached message, in no particular order.
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::Storage`] when the backend fails.
+    fn all_messages(&self) -> Result<Vec<MessageMeta>, CacheError>;
 
     /// Number of messages cached in a folder.
     ///
@@ -194,6 +211,10 @@ impl MailCache for MemoryCache {
         Ok(self.messages.get(id).cloned())
     }
 
+    fn all_messages(&self) -> Result<Vec<MessageMeta>, CacheError> {
+        Ok(self.messages.values().cloned().collect())
+    }
+
     fn folder_len(&self, folder_id: &str) -> Result<usize, CacheError> {
         Ok(self
             .messages
@@ -258,6 +279,9 @@ pub(crate) mod tests {
             id: id.to_owned(),
             folder_id: folder.to_owned(),
             from: Some("sender@example.com".to_owned()),
+            from_name: Some("Sender".to_owned()),
+            to: vec!["me@example.com".to_owned()],
+            other: false,
             subject: Some("Hello".to_owned()),
             received: Some("2026-11-30T08:00:00Z".to_owned()),
             is_read: false,

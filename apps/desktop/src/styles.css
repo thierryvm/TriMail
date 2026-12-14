@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+/* Tokens from design/tokens.json (ADR 0002). Light first, dark follows the system. */
+:root {
+  --accent: #2563eb;
+  --accent-text: #1d4ed8;
+  --accent-soft: #e8f0fe;
+  --mint: #0f9f8f;
+  --mint-text: #0b7a6e;
+  --mint-soft: #ddf5f1;
+  --danger: #c9363b;
+  --bg: #f5f6f8;
+  --window: #ffffff;
+  --card: #f5f6f8;
+  --field: #eef0f3;
+  --selected: #e8f0fe;
+  --border: #e3e5ea;
+  --text: #0b0d12;
+  --text-2: #5b6170;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --accent: #3b6ff0;
+    --accent-text: #8cb0ff;
+    --accent-soft: #1a2540;
+    --mint: #2dd4bf;
+    --mint-text: #2dd4bf;
+    --mint-soft: #10302c;
+    --danger: #ff6369;
+    --bg: #0b0c0f;
+    --window: #16181d;
+    --card: #1c1f25;
+    --field: #1f2228;
+    --selected: #1d2a44;
+    --border: #262a31;
+    --text: #f2f3f5;
+    --text-2: #a1a7b3;
+  }
+}
+
+@theme inline {
+  --color-accent: var(--accent);
+  --color-accent-text: var(--accent-text);
+  --color-accent-soft: var(--accent-soft);
+  --color-mint: var(--mint);
+  --color-mint-text: var(--mint-text);
+  --color-mint-soft: var(--mint-soft);
+  --color-danger: var(--danger);
+  --color-bg: var(--bg);
+  --color-window: var(--window);
+  --color-card: var(--card);
+  --color-field: var(--field);
+  --color-selected: var(--selected);
+  --color-line: var(--border);
+  --color-ink: var(--text);
+  --color-ink-2: var(--text-2);
+  --font-sans: Inter, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}

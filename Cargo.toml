@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/trimail-core", "crates/trimail-cli"]
+members = ["crates/trimail-core", "crates/trimail-cli", "apps/desktop/src-tauri"]
+# The desktop app needs WebView libraries; `cargo build` at the root skips it.
+default-members = ["crates/trimail-core", "crates/trimail-cli"]
 
 [workspace.package]
 version = "0.1.0"

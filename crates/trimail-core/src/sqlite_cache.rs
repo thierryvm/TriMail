@@ -28,6 +28,9 @@ CREATE TABLE messages (
     id        TEXT PRIMARY KEY NOT NULL,
     folder_id TEXT NOT NULL,
     sender    TEXT,
+    sender_name TEXT,
+    recipients TEXT NOT NULL DEFAULT '',
+    other     INTEGER NOT NULL DEFAULT 0,
     subject   TEXT,
     received  TEXT,
     is_read   INTEGER NOT NULL,
@@ -292,6 +295,27 @@ impl SqliteCache {
     }
 }
 
+/// Recipients are stored one per line; an address never holds a newline.
+fn join_recipients(to: &[String]) -> String {
+    to.iter()
+        .filter(|address| !address.contains('\n'))
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn split_recipients(stored: &str) -> Vec<String> {
+    stored
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Columns read by [`message_from_row`], in order.
+const MESSAGE_COLUMNS: &str =
+    "id, folder_id, sender, subject, received, is_read, flagged, sender_name, recipients, other";
+
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<MessageMeta> {
     Ok(MessageMeta {
         id: row.get(0)?,
@@ -301,6 +325,9 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<MessageMeta> {
         received: row.get(4)?,
         is_read: row.get(5)?,
         flagged: row.get(6)?,
+        from_name: row.get(7)?,
+        to: split_recipients(&row.get::<_, String>(8)?),
+        other: row.get(9)?,
     })
 }
 
@@ -365,8 +392,9 @@ impl MailCache for SqliteCache {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO messages
-                 (id, folder_id, sender, subject, received, is_read, flagged)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (id, folder_id, sender, subject, received, is_read, flagged,
+                  sender_name, recipients, other)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     message.id,
                     message.folder_id,
@@ -374,7 +402,10 @@ impl MailCache for SqliteCache {
                     message.subject,
                     message.received,
                     message.is_read,
-                    message.flagged
+                    message.flagged,
+                    message.from_name,
+                    join_recipients(&message.to),
+                    message.other
                 ],
             )
             .map_err(storage)?;
@@ -391,13 +422,21 @@ impl MailCache for SqliteCache {
     fn message(&self, id: &str) -> Result<Option<MessageMeta>, CacheError> {
         self.conn
             .query_row(
-                "SELECT id, folder_id, sender, subject, received, is_read, flagged
-                 FROM messages WHERE id = ?1",
+                &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"),
                 [id],
                 message_from_row,
             )
             .optional()
             .map_err(storage)
+    }
+
+    fn all_messages(&self) -> Result<Vec<MessageMeta>, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {MESSAGE_COLUMNS} FROM messages"))
+            .map_err(storage)?;
+        let rows = stmt.query_map([], message_from_row).map_err(storage)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(storage)
     }
 
     fn folder_len(&self, folder_id: &str) -> Result<usize, CacheError> {

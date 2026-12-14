@@ -1,7 +1,7 @@
 # ADR 0003 — Framework de l'interface graphique
 
 - **Date** : 29 novembre 2026
-- **Statut** : proposée
+- **Statut** : acceptée (dépendances Tauri, React, Tailwind validées par Thierry le 14 décembre 2026)
 
 ## Contexte
 
