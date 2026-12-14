@@ -22,7 +22,7 @@ Démarrage. Rien ne touche encore à la boîte mail.
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo run
+cargo run -p trimail-cli
 ```
 
 ## Décisions
@@ -37,3 +37,9 @@ Chaque choix d'architecture a son ADR dans [`docs/adr/`](docs/adr/).
   d'environnement `TRIMAIL_CLIENT_ID`), pour que chacun utilise sa propre appli.
 - Les jetons d'accès sont rangés dans le trousseau du système (Windows Credential
   Manager, macOS Keychain, Secret Service sous Linux), jamais dans un fichier.
+
+## Organisation du code
+
+- `crates/trimail-core` : le cœur (Microsoft Graph, cache, file d'actions). Aucune interface.
+- `crates/trimail-cli` : la ligne de commande, un simple client du cœur.
+- L'appli à double-cliquer (Tauri) arrivera dans `apps/desktop` (ADR 0003).
