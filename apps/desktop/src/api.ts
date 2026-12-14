@@ -49,6 +49,16 @@ export type Group = {
   destination: string | null;
   destination_is_new: boolean;
   moves: number;
+  moves_from: [string, number][];
+};
+
+export type QuarantineRow = {
+  id: string;
+  from: string;
+  from_name: string | null;
+  subject: string;
+  received: string;
+  came_from: string;
 };
 
 export type PlanView = {
@@ -153,6 +163,9 @@ export const api = {
   pickBackupDir: () => invoke<{ backup_dir: string | null } | null>("pick_backup_dir"),
   backup: (account: string) => invoke<BackupInfo>("backup", { account }),
   openBackupDir: (account: string) => invoke<void>("open_backup_dir", { account }),
+  quarantine: (account: string) => invoke<QuarantineRow[]>("quarantine", { account }),
+  release: (account: string, ids: string[]) => invoke<Applied>("release", { account, ids }),
+  emptyQuarantine: (account: string) => invoke<Applied>("empty_quarantine", { account }),
   appVersion: () => invoke<string>("app_version"),
   checkUpdate: () => invoke<UpdateInfo | null>("check_update"),
   installUpdate: () => invoke<void>("install_update"),

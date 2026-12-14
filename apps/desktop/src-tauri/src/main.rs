@@ -17,7 +17,8 @@ use trimail::backup::BackupProgress;
 use trimail::folders::MailFolder;
 use trimail::graph_actions::MessageText;
 use trimail::service::{
-    Applied, BackupInfo, Batch, MessageRow, Progress, Selection, Service, ServiceError, Settings,
+    Applied, BackupInfo, Batch, MessageRow, Progress, QuarantineRow, Selection, Service,
+    ServiceError, Settings,
 };
 
 /// What the app remembers between two commands.
@@ -85,6 +86,8 @@ struct GroupView {
     destination: Option<String>,
     destination_is_new: bool,
     moves: usize,
+    /// Where the mail that moves is now: (folder, count), biggest first.
+    moves_from: Vec<(String, usize)>,
 }
 
 #[derive(Serialize)]
@@ -105,7 +108,35 @@ struct PlanView {
     groups: Vec<GroupView>,
 }
 
-fn view(plan: &Plan, folders: usize) -> PlanView {
+const WELL_KNOWN_NAMES: [(&str, &str); 6] = [
+    ("inbox", "Boîte de réception"),
+    ("archive", "Archive"),
+    ("sentitems", "Éléments envoyés"),
+    ("drafts", "Brouillons"),
+    ("junkemail", "Courrier indésirable"),
+    ("deleteditems", "Éléments supprimés"),
+];
+
+fn view(plan: &Plan, tree: &[MailFolder]) -> PlanView {
+    let paths = analysis::folder_paths(tree);
+    let name_of = |id: &str| -> String {
+        if let Some((_, n)) = WELL_KNOWN_NAMES.iter().find(|(w, _)| *w == id) {
+            return (*n).to_owned();
+        }
+        match tree.iter().find(|f| f.id == id) {
+            Some(f) => match f.well_known.as_deref() {
+                Some(w) => WELL_KNOWN_NAMES
+                    .iter()
+                    .find(|(k, _)| *k == w)
+                    .map_or_else(|| f.name.clone(), |(_, n)| (*n).to_owned()),
+                None => paths
+                    .get(id)
+                    .map_or_else(|| f.name.clone(), |(p, _)| p.clone()),
+            },
+            None => "un autre dossier".to_owned(),
+        }
+    };
+    let folders = tree.len();
     PlanView {
         analysed: plan.analysed,
         folders,
@@ -140,6 +171,18 @@ fn view(plan: &Plan, folders: usize) -> PlanView {
                 destination: g.destination.as_ref().map(|d| d.name().to_owned()),
                 destination_is_new: matches!(g.destination, Some(Destination::New { .. })),
                 moves: g.moves.len(),
+                moves_from: {
+                    let mut tally: Vec<(String, usize)> = Vec::new();
+                    for m in &g.moves {
+                        let name = name_of(&m.from_folder);
+                        match tally.iter_mut().find(|(n, _)| *n == name) {
+                            Some((_, c)) => *c += 1,
+                            None => tally.push((name, 1)),
+                        }
+                    }
+                    tally.sort_by_key(|t| std::cmp::Reverse(t.1));
+                    tally
+                },
             })
             .collect(),
     }
@@ -175,7 +218,7 @@ async fn analyse(
         Ok((tree, plan))
     })
     .await?;
-    let shown = view(&plan, tree.len());
+    let shown = view(&plan, &tree);
     let mut mem = memory.lock().map_err(|_| lost())?;
     mem.trees.insert(account.clone(), tree);
     mem.plans.insert(account, plan);
@@ -189,7 +232,7 @@ fn replan(memory: State<'_, Shared>, account: String) -> Result<PlanView, UiErro
     let mut mem = memory.lock().map_err(|_| lost())?;
     let tree = mem.trees.get(&account).cloned().unwrap_or_default();
     let plan = svc.plan(&account, &tree, &analysis::today_iso())?;
-    let shown = view(&plan, tree.len());
+    let shown = view(&plan, &tree);
     mem.plans.insert(account, plan);
     Ok(shown)
 }
@@ -216,9 +259,95 @@ async fn apply(
         (plan, mem.trees.get(&account).cloned().unwrap_or_default())
     };
     let selection = Selection { senders, trash };
+    let id = account.clone();
+    let (applied, tree) = off_thread(move || async move {
+        let svc = service()?;
+        let applied = svc
+            .apply(&id, &plan, &selection, &tree, |p: Progress| {
+                let _ = app.emit("progress", p);
+            })
+            .await?;
+        // A folder may have been created: the next plan must know it.
+        let tree = svc.folder_tree(&id).await.unwrap_or(tree);
+        Ok((applied, tree))
+    })
+    .await?;
+    memory
+        .lock()
+        .map_err(|_| lost())?
+        .trees
+        .insert(account, tree);
+    Ok(applied)
+}
+
+/// The folder tree of `account`: the one in memory when it knows the
+/// quarantine folder, otherwise a fresh one from Outlook (after a restart).
+async fn known_tree(memory: &State<'_, Shared>, account: &str) -> Result<Vec<MailFolder>, UiError> {
+    let cached = memory
+        .lock()
+        .map_err(|_| lost())?
+        .trees
+        .get(account)
+        .cloned();
+    if let Some(tree) = cached
+        && tree.iter().any(|f| f.name == trimail::service::QUARANTINE)
+    {
+        return Ok(tree);
+    }
+    let id = account.to_owned();
+    let tree = off_thread(move || async move { Ok(service()?.folder_tree(&id).await?) }).await?;
+    memory
+        .lock()
+        .map_err(|_| lost())?
+        .trees
+        .insert(account.to_owned(), tree.clone());
+    Ok(tree)
+}
+
+/// The quarantine folder's mail.
+#[tauri::command]
+async fn quarantine(
+    memory: State<'_, Shared>,
+    account: String,
+) -> Result<Vec<QuarantineRow>, UiError> {
+    let tree = known_tree(&memory, &account).await?;
+    Ok(service()?.quarantine(&account, &tree)?)
+}
+
+/// Puts quarantined mail back where it came from; `ids` empty means all.
+#[tauri::command]
+async fn release(
+    app: tauri::AppHandle,
+    memory: State<'_, Shared>,
+    account: String,
+    ids: Vec<String>,
+) -> Result<Applied, UiError> {
+    if ids.len() > 100_000 || ids.iter().any(|i| i.len() > 512) {
+        return Err(UiError("sélection invalide".to_owned()));
+    }
+    let tree = known_tree(&memory, &account).await?;
     off_thread(move || async move {
         Ok(service()?
-            .apply(&account, &plan, &selection, &tree, |p: Progress| {
+            .release(&account, &tree, &ids, |p: Progress| {
+                let _ = app.emit("progress", p);
+            })
+            .await?)
+    })
+    .await
+}
+
+/// Empties the quarantine into Outlook's Deleted Items, after Thierry
+/// confirmed it in the app.
+#[tauri::command]
+async fn empty_quarantine(
+    app: tauri::AppHandle,
+    memory: State<'_, Shared>,
+    account: String,
+) -> Result<Applied, UiError> {
+    let tree = known_tree(&memory, &account).await?;
+    off_thread(move || async move {
+        Ok(service()?
+            .empty_quarantine(&account, &tree, |p: Progress| {
                 let _ = app.emit("progress", p);
             })
             .await?)
@@ -569,7 +698,10 @@ fn main() {
             open_backup_dir,
             check_update,
             install_update,
-            app_version
+            app_version,
+            quarantine,
+            release,
+            empty_quarantine
         ])
         .run(tauri::generate_context!());
     if let Err(err) = built {
