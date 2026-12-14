@@ -1,0 +1,15 @@
+{
+  "name": "trimail-video",
+  "private": true,
+  "type": "module",
+  "description": "Presentation video of TriMail: captures the demo build, renders the motion-design composition frame by frame.",
+  "scripts": {
+    "capture": "node capture.mjs",
+    "render": "node render.mjs",
+    "encode": "ffmpeg -y -framerate 30 -i frames/f%05d.jpg -c:v libx264 -preset slower -crf 24 -pix_fmt yuv420p -movflags +faststart -tune animation trimail-presentation.mp4",
+    "gif": "ffmpeg -y -ss 18.8 -to 40.6 -i trimail-presentation.mp4 -vf \"setpts=PTS/1.5,fps=12,scale=720:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse=dither=bayer:bayer_scale=5\" trimail-presentation.gif"
+  },
+  "devDependencies": {
+    "puppeteer-core": "^26.1.0"
+  }
+}

@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<title>TriMail – présentation</title>
+<!--
+  Motion-design composition for the TriMail presentation video.
+  Everything on screen is a pure function of time: window.render(t) draws
+  the frame at t seconds, so the renderer can capture frames one by one.
+  Screens come from the demo build (fictional mailbox, see apps/desktop/demo).
+-->
+<style>
+  :root {
+    --accent: #2563EB; --accent-dark: #3B6FF0; --accent-soft: #E8F0FE;
+    --mint: #0F9F8F; --mint-dark: #2DD4BF; --danger: #C9363B;
+    --bg: #0B0C0F; --ink: #0B0D12;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; background: var(--bg); }
+  body { font-family: Inter, system-ui, sans-serif; color: #F2F3F5; -webkit-font-smoothing: antialiased; font-feature-settings: "tnum" 1, "cv11" 1; }
+  #stage { position: absolute; inset: 0; overflow: hidden; }
+  .abs { position: absolute; left: 0; top: 0; will-change: transform, opacity; }
+
+  /* Background */
+  #bg { position: absolute; inset: 0; background: radial-gradient(1200px 800px at 50% 120%, #10204A 0%, #0B0C0F 60%); }
+  .blob { position: absolute; width: 900px; height: 900px; border-radius: 50%; filter: blur(140px); opacity: .45; }
+  #grid { position: absolute; inset: -200px; background-image: linear-gradient(rgba(255,255,255,.035) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.035) 1px, transparent 1px); background-size: 64px 64px; mask-image: radial-gradient(closest-side, #000 30%, transparent 100%); }
+
+  /* Chaos cards */
+  .card { width: 300px; height: 74px; border-radius: 14px; background: #fff; color: var(--ink); display: flex; align-items: center; gap: 12px; padding: 0 16px; box-shadow: 0 18px 40px rgba(0,0,0,.35); }
+  .card .av { width: 38px; height: 38px; border-radius: 50%; flex: none; display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 16px; }
+  .card .tx { min-width: 0; flex: 1; }
+  .card .nm { font-weight: 650; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .sb { font-size: 13px; color: #5B6170; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
+  .card .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); flex: none; }
+
+  /* Big type */
+  .headline { text-shadow: 0 8px 40px rgba(0,0,0,.75), 0 2px 8px rgba(0,0,0,.6); font-weight: 800; letter-spacing: -0.035em; line-height: 1.02; text-align: center; width: 1920px; }
+  .word { display: inline-block; will-change: transform, opacity; }
+  #counter { text-shadow: 0 8px 40px rgba(0,0,0,.75); font-weight: 800; letter-spacing: -0.04em; font-size: 168px; width: 1920px; text-align: center; }
+  #counterLbl { font-weight: 600; font-size: 34px; color: #A1A7B3; width: 1920px; text-align: center; }
+
+  /* Logo */
+  #logo svg { width: 220px; height: 220px; filter: drop-shadow(0 30px 60px rgba(37,99,235,.45)); }
+  #wordmark { font-size: 128px; font-weight: 800; letter-spacing: -0.04em; width: 1920px; text-align: center; }
+  #wordmark .m { color: #8CB0FF; }
+  #tagline { font-size: 38px; font-weight: 500; color: #C9CED8; width: 1920px; text-align: center; letter-spacing: -0.01em; }
+
+  /* App window */
+  #win { width: 1440px; height: 900px; transform-origin: 0 0; }
+  #winInner { position: absolute; inset: 0; z-index: 0; border-radius: 22px; overflow: hidden; background: #F5F6F8; box-shadow: 0 0 0 1px rgba(255,255,255,.08), 0 60px 120px rgba(0,0,0,.55), 0 20px 40px rgba(0,0,0,.35); }
+  #winInner img { position: absolute; left: 0; top: 0; width: 1440px; height: 900px; opacity: 0; }
+  #cursor { z-index: 5; width: 34px; height: 34px; filter: drop-shadow(0 4px 8px rgba(0,0,0,.35)); }
+  .ripple { width: 80px; height: 80px; margin: -40px 0 0 -40px; border-radius: 50%; border: 4px solid var(--accent); opacity: 0; }
+  .spot { border-radius: 14px; box-shadow: 0 0 0 4px rgba(37,99,235,.9), 0 0 0 14px rgba(37,99,235,.18); opacity: 0; }
+
+  /* Captions */
+  #cap { left: 0; width: 1920px; display: flex; flex-direction: column; align-items: center; }
+  #capGlass { display: flex; flex-direction: column; align-items: center; padding: 22px 48px 24px; border-radius: 30px; background: rgba(11,12,15,.84); backdrop-filter: blur(22px) saturate(1.2); box-shadow: 0 0 0 1px rgba(255,255,255,.07), 0 30px 80px rgba(0,0,0,.45); }
+  #capRow { display: flex; align-items: center; gap: 22px; }
+  #capNum { width: 64px; height: 64px; border-radius: 50%; background: var(--accent); color: #fff; display: grid; place-items: center; font-size: 32px; font-weight: 800; box-shadow: 0 10px 30px rgba(37,99,235,.5); }
+  #capTitle { font-size: 64px; font-weight: 800; letter-spacing: -0.03em; white-space: nowrap; }
+  #capSub { margin-top: 12px; font-size: 28px; color: #A1A7B3; font-weight: 500; white-space: nowrap; }
+
+  /* Pills / badges */
+  .pill { display: inline-flex; align-items: center; gap: 14px; padding: 18px 30px; border-radius: 999px; font-size: 30px; font-weight: 700; white-space: nowrap; box-shadow: 0 24px 60px rgba(0,0,0,.35); }
+  .pill.mint { background: #10302C; color: #5EEAD4; border: 2px solid rgba(45,212,191,.5); }
+  .pill.blue { background: #1A2540; color: #B9CEFF; border: 2px solid rgba(91,140,255,.5); }
+  .pill.light { background: #fff; color: var(--ink); }
+  .pill svg { width: 34px; height: 34px; flex: none; }
+
+  .chip { padding: 14px 24px; border-radius: 16px; font-size: 26px; font-weight: 650; white-space: nowrap; box-shadow: 0 16px 40px rgba(0,0,0,.35); }
+  .chip b { font-weight: 800; margin-left: 10px; }
+
+  #big { width: 1920px; text-align: center; }
+  #bigNum { font-size: 150px; font-weight: 800; letter-spacing: -0.04em; color: #fff; text-shadow: 0 20px 60px rgba(15,159,143,.6); }
+  #bigLbl { font-size: 40px; font-weight: 600; color: #5EEAD4; margin-top: -6px; }
+  .spark { width: 18px; height: 18px; margin: -9px; border-radius: 4px; }
+  .ring { width: 300px; height: 300px; margin: -150px; border-radius: 50%; border: 6px solid var(--mint-dark); opacity: 0; }
+
+  #outroPills { width: 1920px; display: flex; justify-content: center; gap: 22px; }
+  #outroFoot { width: 1920px; text-align: center; font-size: 26px; color: #7D8494; font-weight: 500; letter-spacing: .02em; }
+  #fade { position: absolute; inset: 0; background: #000; pointer-events: none; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="bg"><div id="grid"></div><div class="blob" id="b1" style="background:#2563EB"></div><div class="blob" id="b2" style="background:#0F9F8F"></div></div>
+  <div id="cards"></div>
+
+  <div class="abs headline" id="h1" style="font-size:112px"></div>
+  <div class="abs" id="counter">0</div>
+  <div class="abs" id="counterLbl">mails, dont 412 pas lus</div>
+
+  <div class="abs" id="logo"></div>
+  <div class="abs" id="wordmark">Tri<span class="m">Mail</span></div>
+  <div class="abs" id="tagline">Ta boîte mail rangée. En expert. Sans rien perdre.</div>
+
+  <div class="abs" id="win">
+    <div id="winInner"></div>
+    <div class="abs spot" id="spot"></div>
+    <div class="abs ripple" id="ripple"></div>
+    <svg class="abs" id="cursor" viewBox="0 0 24 24"><path d="M4 2.5 L4 19 L8.6 14.9 L11.6 21.5 L14.5 20.2 L11.6 13.8 L17.8 13.6 Z" fill="#0B0D12" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg>
+  </div>
+
+  <div class="abs" id="cap">
+    <div id="capGlass"><div id="capRow"><div id="capNum">1</div><div id="capTitle"></div></div>
+    <div id="capSub"></div></div>
+  </div>
+
+  <div id="chips"></div>
+  <div class="abs" id="badge"></div>
+
+  <div id="sparks"></div>
+  <div class="abs ring" id="ring1"></div><div class="abs ring" id="ring2"></div>
+  <div class="abs" id="big"><div id="bigNum">389</div><div id="bigLbl">mails rangés dans Outlook</div></div>
+
+  <div class="abs" id="outroPills"></div>
+  <div class="abs" id="outroFoot">Pour Windows  —  Hotmail et Outlook.com</div>
+  <div id="fade"></div>
+</div>
+
+<script>
+// ---------- helpers ----------
+const $ = (id) => document.getElementById(id);
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const eio = (k) => (k < 0.5 ? 4 * k * k * k : 1 - Math.pow(-2 * k + 2, 3) / 2);
+const eout = (k) => 1 - Math.pow(1 - k, 3);
+const ein = (k) => k * k * k;
+const back = (k) => { const c = 1.70158, c3 = c + 1; return 1 + c3 * Math.pow(k - 1, 3) + c * Math.pow(k - 1, 2); };
+const spring = (k) => (k >= 1 ? 1 : 1 - Math.exp(-6 * k) * Math.cos(10 * k));
+// Opacity window: fades in over [a, a+fi], out over [b-fo, b].
+const win = (t, a, b, fi = 0.35, fo = 0.35) => Math.min(eout(prog(t, a, a + fi)), 1 - ein(prog(t, b - fo, b)));
+function rng(seed) { return () => ((seed = (seed * 16807) % 2147483647) - 1) / 2147483646; }
+const fmt = (v) => new Intl.NumberFormat("fr-BE").format(Math.round(v)).replace(/ | /g, " ");
+function set(el, x, y, s = 1, o = 1, extra = "") {
+  el.style.transform = `translate(${x}px, ${y}px) ${extra} scale(${s})`;
+  el.style.opacity = o;
+}
+
+// ---------- background ----------
+function drawBg(t) {
+  $("b1").style.transform = `translate(${-200 + 160 * Math.sin(t * 0.35)}px, ${-300 + 120 * Math.cos(t * 0.27)}px)`;
+  $("b2").style.transform = `translate(${1250 + 140 * Math.cos(t * 0.31)}px, ${500 + 140 * Math.sin(t * 0.23)}px)`;
+  $("grid").style.transform = `translate(${(t * 12) % 64}px, ${(t * 8) % 64}px)`;
+}
+
+// ---------- scene 1: chaos ----------
+const SENDERS = [
+  ["Méga Soldes", "-70 % sur TOUT, ce week-end seulement", "#C9363B"],
+  ["Colis Express", "Votre colis est en route", "#F59E0B"],
+  ["Banque Lumen", "Votre extrait de compte", "#2563EB"],
+  ["Le Petit Moka", "☕ -20 % sur les grains du mois", "#8B5CF6"],
+  ["ClicReseau", "Vous avez 12 nouvelles notifications", "#0EA5E9"],
+  ["Volta Énergie", "Votre facture de décembre", "#0F9F8F"],
+  ["Flash Promo", "Dernière chance !!!", "#EF4444"],
+  ["Julie Martin", "Photos de dimanche 📸", "#EC4899"],
+  ["Ciné Lumière", "Le programme de la semaine", "#6366F1"],
+  ["Assurances Horizon", "Votre attestation annuelle", "#14B8A6"],
+  ["Rail Évasion", "Votre billet électronique", "#22C55E"],
+  ["Mutuelle Azur", "Remboursement effectué", "#06B6D4"],
+];
+const CARDS = [];
+(function buildCards() {
+  const r = rng(7);
+  const box = $("cards");
+  for (let i = 0; i < 64; i++) {
+    const s = SENDERS[i % SENDERS.length];
+    const el = document.createElement("div");
+    el.className = "card abs";
+    el.innerHTML = `<div class="av" style="background:${s[2]}">${s[0][0]}</div><div class="tx"><div class="nm">${s[0]}</div><div class="sb">${s[1]}</div></div><div class="dot"></div>`;
+    box.appendChild(el);
+    CARDS.push({ el, x: r() * 1920 - 150, delay: r() * 3.2, vy: 500 + r() * 500, rot: (r() - 0.5) * 50, vr: (r() - 0.5) * 60, floor: 760 + r() * 320, z: 0.7 + r() * 0.45 });
+  }
+})();
+function drawCards(t) {
+  const suck = eio(prog(t, 4.5, 5.4));
+  for (const c of CARDS) {
+    const lt = t - c.delay;
+    if (lt <= 0 || t > 5.5) { c.el.style.opacity = 0; continue; }
+    let y = -120 + c.vy * lt + 260 * lt * lt;
+    let rot = c.rot + c.vr * lt;
+    if (y > c.floor) { y = c.floor; rot = c.rot * 0.6; }
+    const x = lerp(c.x, 960 - 150, suck);
+    y = lerp(y, 540 - 37, suck);
+    set(c.el, x, y, c.z * (1 - suck * 0.9), 1 - prog(t, 5.1, 5.45), `rotate(${rot * (1 - suck)}deg)`);
+  }
+}
+
+// ---------- kinetic headline ----------
+function setWords(el, text) {
+  el.innerHTML = text.split(" ").map((w) => `<span class="word">${w}</span>`).join(" ");
+  return [...el.querySelectorAll(".word")];
+}
+const H1 = setWords($("h1"), "Ta boîte mail déborde ?");
+function drawWords(words, t, start, end, stagger = 0.08) {
+  words.forEach((w, i) => {
+    const k = back(prog(t, start + i * stagger, start + i * stagger + 0.5));
+    const o = Math.min(prog(t, start + i * stagger, start + i * stagger + 0.25), 1 - prog(t, end - 0.3, end));
+    w.style.transform = `translateY(${(1 - k) * 80}px) rotate(${(1 - k) * 6}deg)`;
+    w.style.opacity = o;
+  });
+}
+
+// ---------- logo ----------
+$("logo").innerHTML = `<svg viewBox="0 0 64 64">
+  <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#4C86FF"/><stop offset="1" stop-color="#1D4ED8"/></linearGradient></defs>
+  <rect id="lgBg" width="64" height="64" rx="15" fill="url(#g)"/>
+  <rect id="lgEnv" x="11" y="14" width="42" height="37" rx="7" fill="none" stroke="#fff" stroke-width="3.5" pathLength="1" stroke-dasharray="1 1"/>
+  <path id="lgC1" d="M15 20 L32 31 L49 20" fill="none" stroke="#fff" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" pathLength="1" stroke-dasharray="1 1"/>
+  <path id="lgC2" d="M23 33.2 L32 39 L41 33.2" fill="none" stroke="#fff" stroke-opacity="0.7" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" pathLength="1" stroke-dasharray="1 1"/>
+  <path id="lgC3" d="M28.5 44.2 L32 46.5 L35.5 44.2" fill="none" stroke="#fff" stroke-opacity="0.45" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" pathLength="1" stroke-dasharray="1 1"/>
+</svg>`;
+function drawLogo(el, t, t0, cx, cy, size) {
+  const k = spring(prog(t, t0, t0 + 0.9));
+  const s = size / 220;
+  set(el, cx - 110, cy - 110, Math.max(0.0001, k) * s, prog(t, t0, t0 + 0.2), `rotate(${(1 - k) * -25}deg)`);
+  const draw = (id, a, b) => ($(id).style.strokeDashoffset = 1 - eio(prog(t, a, b)));
+  draw("lgEnv", t0 + 0.2, t0 + 0.9);
+  draw("lgC1", t0 + 0.55, t0 + 1.0);
+  draw("lgC2", t0 + 0.75, t0 + 1.15);
+  draw("lgC3", t0 + 0.9, t0 + 1.3);
+}
+
+// ---------- app window ----------
+const SHOTS = ["backup-before", "backup-busy-40", "backup-busy-90", "backup-done", "home-saved", "analyse-busy-30", "analyse-busy-80", "sort", "sort-c1", "sort-c2", "sort-c3", "sort-scrolled", "correct-menu", "corrected", "trash", "trash-c1", "trash-c2", "trash-c3", "trash-c4", "sort-ready", "sort-all", "apply-busy-50", "home-done"];
+const IMG = {};
+for (const s of SHOTS) { const im = document.createElement("img"); im.src = `shots/${s}.png`; $("winInner").appendChild(im); IMG[s] = im; }
+let META = {};
+
+// Which screen is shown from when (crossfade 0.22 s).
+const SCREENS = [
+  [0, "backup-before"], [10.15, "backup-busy-40"], [11.3, "backup-busy-90"], [12.5, "backup-done"],
+  [15.1, "home-saved"], [16.55, "analyse-busy-30"], [17.5, "analyse-busy-80"], [19.0, "sort"],
+  [24.0, "sort-c1"], [24.55, "sort-c2"], [25.1, "sort-c3"], [25.9, "sort-scrolled"],
+  [26.95, "correct-menu"], [28.05, "corrected"],
+  [31.1, "trash"], [32.1, "trash-c1"], [32.5, "trash-c2"], [32.9, "trash-c3"], [33.3, "trash-c4"],
+  [36.2, "sort-ready"], [37.05, "sort-all"], [38.25, "apply-busy-50"], [39.2, "home-done"],
+];
+function drawScreens(t) {
+  let cur = 0;
+  for (let i = 0; i < SCREENS.length; i++) if (t >= SCREENS[i][0]) cur = i;
+  for (const s of SHOTS) IMG[s].style.opacity = 0;
+  const [t0, name] = SCREENS[cur];
+  const k = cur === 0 ? 1 : eio(prog(t, t0, t0 + 0.22));
+  if (cur > 0) IMG[SCREENS[cur - 1][1]].style.opacity = 1;
+  IMG[name].style.opacity = k;
+  IMG[name].style.zIndex = 2;
+  if (cur > 0) IMG[SCREENS[cur - 1][1]].style.zIndex = 1;
+}
+
+// Camera keys: [t, zoom, focusX, focusY, rotY, rotX, screenX, screenY]. Zoom 1 = window at 0.8 scale.
+const BASE = 0.8;
+const CAM = [
+  [8.0, 0.8, 720, 450, -22, 14, 960, 1500],
+  [9.1, 1.0, 720, 450, -4, 3, 960, 640],
+  [9.6, 1.0, 720, 450, 0, 0, 960, 640],
+  [10.2, 1.32, 900, 330, 0, 0, 960, 640],
+  [10.9, 1.0, 720, 450, 0, 0, 960, 640],
+  [12.6, 1.0, 720, 450, 0, 0, 960, 640],
+  [13.4, 1.35, 1000, 300, -3, 0, 960, 640],
+  [14.8, 1.38, 1000, 300, -3, 0, 960, 640],
+  [15.5, 1.0, 720, 450, 0, 0, 960, 640],
+  [16.0, 1.15, 1000, 400, 0, 0, 960, 640],
+  [16.6, 1.0, 720, 450, 0, 0, 960, 640],
+  [19.2, 1.0, 720, 450, 0, 0, 960, 640],
+  [20.2, 1.4, 1060, 360, -4, 1, 960, 660],
+  [22.4, 1.42, 1060, 470, -4, 1, 960, 660],
+  [23.3, 1.38, 560, 400, 0, 0, 960, 660],
+  [25.4, 1.38, 560, 420, 0, 0, 960, 660],
+  [26.1, 1.3, 1000, 560, 0, 0, 960, 660],
+  [27.6, 1.3, 1000, 640, 0, 0, 960, 660],
+  [28.3, 1.0, 720, 450, 0, 0, 960, 640],
+  [29.0, 1.4, 780, 220, 0, 0, 960, 660],
+  [30.6, 1.42, 780, 230, 0, 0, 960, 660],
+  [31.3, 1.0, 720, 450, 0, 0, 960, 640],
+  [31.8, 1.3, 620, 420, 0, 0, 960, 660],
+  [33.4, 1.3, 620, 420, 0, 0, 960, 660],
+  [34.1, 1.4, 1150, 720, -3, -2, 960, 640],
+  [35.7, 1.42, 1150, 720, -3, -2, 960, 640],
+  [36.3, 1.0, 720, 450, 0, 0, 960, 640],
+  [37.3, 1.0, 720, 450, 0, 0, 960, 640],
+  [38.0, 1.25, 1180, 760, 0, 0, 960, 640],
+  [38.4, 1.0, 720, 450, 0, 0, 960, 640],
+  [39.3, 1.0, 720, 450, 0, 0, 960, 640],
+  [39.9, 1.32, 700, 200, 2, 0, 960, 700],
+  [40.8, 1.34, 700, 200, 2, 0, 960, 700],
+  [41.5, 0.7, 720, 450, 18, -10, 960, -900],
+];
+function cam(t) {
+  if (t <= CAM[0][0]) return CAM[0];
+  for (let i = 0; i < CAM.length - 1; i++) {
+    const a = CAM[i], b = CAM[i + 1];
+    if (t <= b[0]) { const k = eio(prog(t, a[0], b[0])); return a.map((v, j) => lerp(v, b[j], k)); }
+  }
+  return CAM[CAM.length - 1];
+}
+function drawWindow(t) {
+  const on = t >= 7.9 && t <= 41.6;
+  $("win").style.opacity = on ? 1 : 0;
+  if (!on) return;
+  const [, z, fx, fy, ry, rx, sx, sy] = cam(t);
+  const s = BASE * z;
+  $("win").style.transform = `translate(${sx}px, ${sy}px) perspective(2400px) rotateY(${ry}deg) rotateX(${rx}deg) scale(${s}) translate(${-fx}px, ${-fy}px)`;
+}
+
+// Cursor keys: [t, x, y, click]. Coordinates in screenshot space.
+let CUR = [];
+function buildCursor() {
+  const m = (shot, key) => META[shot][key];
+  const go = m("backup-before", "go"), an = m("home-saved", "go");
+  const c0 = m("sort", "cb0"), c1 = m("sort", "cb1"), c3 = m("sort", "cb3");
+  const corr = m("sort-scrolled", "corr"), opt = m("correct-menu", "opt");
+  const t0 = m("trash", "cb0"), t1 = m("trash", "cb1"), t2 = m("trash", "cb2"), t3 = m("trash", "cb3");
+  const tg = m("trash-c4", "go"), all = m("sort-ready", "all"), ap = m("sort-all", "apply");
+  CUR = [
+    [9.0, 1250, 760], [9.95, go[0], go[1], 1], [10.6, go[0] + 120, go[1] + 260],
+    [15.3, 1050, 620], [16.3, an[0], an[1], 1], [16.8, an[0] + 60, an[1] + 200],
+    [23.2, 700, 560], [23.85, c0[0], c0[1], 1], [24.4, c1[0], c1[1], 1], [24.95, c3[0], c3[1], 1],
+    [25.6, 760, 560], [26.75, corr[0], corr[1], 1], [27.85, opt[0], opt[1], 1], [28.4, opt[0] + 80, opt[1] - 120],
+    [31.5, 700, 600], [32.0, t0[0], t0[1], 1], [32.4, t1[0], t1[1], 1], [32.8, t2[0], t2[1], 1], [33.2, t3[0], t3[1], 1],
+    [34.1, tg[0] - 40, tg[1] - 10], [35.8, tg[0] - 40, tg[1] - 10],
+    [36.3, 700, 560], [36.9, all[0], all[1], 1], [38.05, ap[0], ap[1], 1], [38.7, ap[0] - 200, ap[1] - 260],
+  ];
+}
+// The cursor is hidden between scenes.
+const CUR_ON = [[9.0, 10.9], [15.3, 17.0], [23.2, 28.7], [31.5, 35.9], [36.3, 38.9]];
+function drawCursor(t) {
+  let x = 0, y = 0;
+  if (CUR.length) {
+    if (t <= CUR[0][0]) [, x, y] = CUR[0];
+    else if (t >= CUR[CUR.length - 1][0]) [, x, y] = CUR[CUR.length - 1];
+    else for (let i = 0; i < CUR.length - 1; i++) {
+      const a = CUR[i], b = CUR[i + 1];
+      if (t >= a[0] && t <= b[0]) {
+        // Dwell 0.12 s on clicks, glide the rest of the way.
+        const k = eio(prog(t, a[0] + (a[3] ? 0.12 : 0), b[0]));
+        x = lerp(a[1], b[1], k); y = lerp(a[2], b[2], k);
+      }
+    }
+  }
+  const vis = Math.max(...CUR_ON.map(([a, b]) => win(t, a, b, 0.2, 0.25)));
+  let press = 1, rip = 0, rx = x, ry = y;
+  for (const c of CUR) if (c[3]) {
+    const d = t - c[0];
+    if (d >= -0.06 && d < 0.14) press = 0.82;
+    if (d >= 0 && d < 0.5) { rip = d / 0.5; rx = c[1]; ry = c[2]; }
+  }
+  set($("cursor"), x - 6, y - 4, press * 1.15, vis);
+  $("cursor").style.transformOrigin = "6px 4px";
+  const r = $("ripple");
+  r.style.transform = `translate(${rx}px, ${ry}px) scale(${0.3 + eout(rip) * 1.1})`;
+  r.style.opacity = rip > 0 ? (1 - rip) * 0.9 * vis : 0;
+}
+
+// ---------- captions ----------
+const CAPS = [
+  [8.6, 14.9, "1", "D'abord, on sauvegarde.", "Chaque mail est copié sur ton PC avant qu'on touche à quoi que ce soit."],
+  [15.2, 22.9, "2", "Il lit toute ta boîte.", "Et propose un plan de rangement complet, en expert."],
+  [23.1, 30.9, "3", "Tu valides. Il apprend.", "Rien n'est coché d'office. Tes corrections deviennent ses règles."],
+  [31.1, 35.9, "4", "À jeter ? En quarantaine.", "Rien n'est jamais supprimé pour de bon."],
+  [36.1, 41.2, "5", "Un clic. C'est rangé.", "Directement dans Outlook, sur tous tes appareils."],
+];
+function drawCaption(t) {
+  const c = CAPS.find(([a, b]) => t >= a && t <= b);
+  const el = $("cap");
+  if (!c) { el.style.opacity = 0; return; }
+  const [a, b, num, title, sub] = c;
+  if ($("capTitle").textContent !== title) { $("capNum").textContent = num; $("capTitle").textContent = title; $("capSub").textContent = sub; }
+  const kin = back(prog(t, a, a + 0.55));
+  const out = eio(prog(t, b - 0.3, b));
+  set(el, 0, 30 + (1 - kin) * -60 - out * 40, 1, Math.min(prog(t, a, a + 0.3), 1 - out));
+  $("capNum").style.transform = `scale(${spring(prog(t, a + 0.05, a + 0.7))}) rotate(${(1 - eout(prog(t, a, a + 0.6))) * -90}deg)`;
+  $("capSub").style.opacity = eout(prog(t, a + 0.25, a + 0.7));
+  $("capSub").style.transform = `translateY(${(1 - eout(prog(t, a + 0.25, a + 0.7))) * 16}px)`;
+}
+
+// ---------- category chips (analysis flourish) ----------
+const CHIPS = [["Banque", 21, "blue"], ["Factures", 14, "blue"], ["Assurances", 9, "blue"], ["Santé & mutuelle", 22, "mint"], ["Administration", 12, "mint"], ["Achats & livraisons", 46, "blue"], ["Voyages", 18, "mint"], ["Personnes", 6, "blue"], ["Newsletters", 61, "blue"], ["Réseaux sociaux", 54, "mint"]];
+const CHIP_EL = CHIPS.map(([l, n, tone]) => {
+  const el = document.createElement("div");
+  el.className = "abs chip";
+  el.style.background = tone === "mint" ? "#10302C" : "#1A2540";
+  el.style.color = tone === "mint" ? "#5EEAD4" : "#B9CEFF";
+  el.style.border = `2px solid ${tone === "mint" ? "rgba(45,212,191,.45)" : "rgba(91,140,255,.45)"}`;
+  el.innerHTML = `${l}<b>${n}</b>`;
+  $("chips").appendChild(el);
+  return el;
+});
+function drawChips(t) {
+  const a = 17.9;
+  // Two rows of chips that burst out of the window centre, hold, then dive back in.
+  const r1 = CHIP_EL.slice(0, 5), r2 = CHIP_EL.slice(5);
+  const place = (row, y) => {
+    const widths = row.map((e) => e.offsetWidth);
+    const total = widths.reduce((s, w) => s + w, 0) + 20 * (row.length - 1);
+    let x = 960 - total / 2;
+    return row.map((e, i) => { const p = [x, y]; x += widths[i] + 20; return p; });
+  };
+  const pos = [...place(r1, 360), ...place(r2, 460)];
+  CHIP_EL.forEach((el, i) => {
+    const st = a + i * 0.07;
+    const k = back(prog(t, st, st + 0.55));
+    const out = eio(prog(t, 19.1 + i * 0.03, 19.55 + i * 0.03));
+    const [px, py] = pos[i];
+    const x = lerp(960 - el.offsetWidth / 2, px, k), y = lerp(640, py, k) + out * 140;
+    set(el, x, y, lerp(0.2, 1, Math.min(1, k)) * (1 - out * 0.6), Math.min(prog(t, st, st + 0.15), 1 - out), `rotate(${(1 - Math.min(k, 1)) * (i % 2 ? 12 : -12)}deg)`);
+  });
+}
+
+// ---------- badges ----------
+const ICON_CHECK = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M7.5 12.5l3 3 6-6.5"/></svg>`;
+const ICON_SHIELD = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8l7.5 3v5.6c0 4.6-3.1 8.4-7.5 9.8-4.4-1.4-7.5-5.2-7.5-9.8V5.8z"/><path d="M8.6 12.2l2.4 2.4 4.4-4.6"/></svg>`;
+const ICON_SPARK = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6"/></svg>`;
+const BADGES = [
+  [13.0, 14.9, "mint", ICON_CHECK, "3 667 mails à l'abri sur ton PC", 860],
+  [28.3, 30.9, "blue", ICON_SPARK, "Règle retenue : Julie Martin → Personnes / Amis", 900],
+  [34.0, 35.9, "mint", ICON_SHIELD, "Quarantaine annulable à tout moment", 900],
+];
+function drawBadge(t) {
+  const b = BADGES.find(([a, e]) => t >= a && t <= e);
+  const el = $("badge");
+  if (!b) { el.style.opacity = 0; return; }
+  const [a, e, tone, icon, text, y] = b;
+  const html = `<div class="pill ${tone}">${icon}<span>${text}</span></div>`;
+  if (el.dataset.k !== text) { el.innerHTML = html; el.dataset.k = text; }
+  const k = spring(prog(t, a, a + 0.7));
+  const w = el.firstChild.offsetWidth;
+  set(el, 960 - w / 2, y + (1 - Math.min(k, 1)) * 60, lerp(0.6, 1, k), Math.min(prog(t, a, a + 0.2), 1 - prog(t, e - 0.3, e)));
+}
+
+// ---------- success burst ----------
+const SPARKS = [];
+(function () {
+  const r = rng(42);
+  for (let i = 0; i < 46; i++) {
+    const el = document.createElement("div");
+    el.className = "abs spark";
+    el.style.background = ["#2DD4BF", "#5B8CFF", "#FFFFFF", "#0F9F8F", "#8CB0FF"][i % 5];
+    if (i % 3 === 0) el.style.borderRadius = "50%";
+    $("sparks").appendChild(el);
+    const ang = r() * Math.PI * 2, sp = 380 + r() * 520;
+    SPARKS.push({ el, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - 200, rot: r() * 720, s: 0.6 + r() * 0.9 });
+  }
+})();
+function drawBurst(t) {
+  const a = 39.45;
+  const d = t - a;
+  for (const p of SPARKS) {
+    if (d < 0 || d > 1.6) { p.el.style.opacity = 0; continue; }
+    const x = 960 + p.vx * d, y = 520 + p.vy * d + 520 * d * d;
+    set(p.el, x, y, p.s, 1 - prog(d, 1.0, 1.6), `rotate(${p.rot * d}deg)`);
+  }
+  [["ring1", 0], ["ring2", 0.15]].forEach(([id, dl]) => {
+    const k = prog(t, a + dl, a + dl + 0.8);
+    set($(id), 960, 520, 0.2 + eout(k) * 2.2, k > 0 && k < 1 ? (1 - k) : 0);
+  });
+  const big = $("big");
+  const k = spring(prog(t, a + 0.05, a + 0.8));
+  const o = Math.min(prog(t, a, a + 0.2), 1 - prog(t, 40.9, 41.3));
+  set(big, 0, 380 + (1 - Math.min(k, 1)) * 40, lerp(0.5, 1, k), o);
+  $("bigNum").textContent = fmt(389 * eout(prog(t, a, a + 0.9)));
+  // Dim the window behind the number.
+  return o;
+}
+
+// ---------- outro ----------
+const OUTRO = [["Sauvegarde d'abord", ICON_SHIELD], ["Rien sans ton accord", ICON_CHECK], ["Tout est annulable", ICON_SPARK]];
+$("outroPills").innerHTML = OUTRO.map(([l, i]) => `<div class="pill blue" style="font-size:26px;padding:14px 26px">${i}<span>${l}</span></div>`).join("");
+const OUTRO_EL = [...$("outroPills").children];
+
+// ---------- frame ----------
+function render(t) {
+  drawBg(t);
+  drawCards(t);
+  // Scene 1 headline + counter
+  drawWords(H1, t, 0.5, 4.5);
+  set($("h1"), 0, 250 + prog(t, 3.8, 4.5) * -30, 1, 1);
+  const co = win(t, 1.1, 4.5, 0.3, 0.35);
+  set($("counter"), 0, 420, lerp(0.85, 1, eout(prog(t, 1.1, 1.6))) * (1 + 0.04 * Math.sin(t * 9) * prog(t, 2.6, 3.6) * (1 - prog(t, 3.6, 4))), co);
+  $("counter").textContent = fmt(3667 * eio(prog(t, 1.1, 3.6)));
+  set($("counterLbl"), 0, 610, 1, win(t, 1.6, 4.5, 0.3, 0.35));
+  // Scene 2 logo (centre), then the outro logo.
+  const lgIntro = t < 9;
+  if (lgIntro) {
+    drawLogo($("logo"), t, 5.0, 960, 400 - eio(prog(t, 7.8, 8.4)) * 220, 220 * (1 - 0.5 * eio(prog(t, 7.8, 8.4))));
+    $("logo").style.opacity = Math.min(prog(t, 5.0, 5.2), 1 - prog(t, 7.9, 8.35));
+  } else {
+    drawLogo($("logo"), t, 41.5, 960, 330, 200);
+  }
+  const wmT = lgIntro ? 5.9 : 42.2;
+  $("wordmark").innerHTML = "Tri<span class='m'>Mail</span>";
+  const wk = back(prog(t, wmT, wmT + 0.6));
+  const wmo = lgIntro ? Math.min(prog(t, wmT, wmT + 0.3), 1 - prog(t, 7.8, 8.2)) : prog(t, wmT, wmT + 0.3);
+  set($("wordmark"), 0, (lgIntro ? 540 : 470) + (1 - wk) * 50 - (lgIntro ? eio(prog(t, 7.8, 8.4)) * 120 : 0), 1, wmo);
+  const tgT = lgIntro ? 6.6 : 42.7;
+  set($("tagline"), 0, (lgIntro ? 705 : 630) + (1 - eout(prog(t, tgT, tgT + 0.6))) * 30, 1,
+    lgIntro ? Math.min(prog(t, tgT, tgT + 0.4), 1 - prog(t, 7.8, 8.1)) : prog(t, tgT, tgT + 0.4));
+  $("tagline").textContent = lgIntro ? "Ta boîte mail rangée. En expert. Sans rien perdre." : "Ta boîte mail, enfin rangée.";
+  OUTRO_EL.forEach((el, i) => {
+    const k = back(prog(t, 43.2 + i * 0.15, 43.8 + i * 0.15));
+    el.style.transform = `translateY(${(1 - k) * 40}px)`;
+    el.style.opacity = prog(t, 43.2 + i * 0.15, 43.5 + i * 0.15);
+  });
+  set($("outroPills"), 0, 745, 1, t > 43 ? 1 : 0);
+  set($("outroFoot"), 0, 880, 1, prog(t, 44.0, 44.5));
+  // Scenes 3-7 app window
+  drawScreens(t);
+  drawWindow(t);
+  drawCursor(t);
+  drawCaption(t);
+  drawChips(t);
+  drawBadge(t);
+  const dim = drawBurst(t);
+  $("winInner").style.filter = dim > 0 ? `brightness(${1 - 0.55 * dim}) blur(${dim * 4}px)` : "none";
+  $("fade").style.opacity = Math.max(1 - prog(t, 0, 0.4), prog(t, DURATION - 0.6, DURATION));
+}
+const DURATION = 46;
+window.DURATION = DURATION;
+window.render = render;
+window.ready = (async () => {
+  META = await (await fetch("shots/meta.json")).json().catch(() => ({}));
+  await Promise.all(Object.values(IMG).map((im) => im.decode().catch(() => {})));
+  await document.fonts.ready;
+  buildCursor();
+  render(0);
+  return true;
+})();
+// Live preview when opened in a browser: ?t=12 to freeze a frame, otherwise loops in real time.
+const q = new URLSearchParams(location.search);
+if (!q.has("render")) window.ready.then(() => {
+  if (q.has("t")) return render(Number(q.get("t")));
+  const start = performance.now();
+  const loop = () => { render(((performance.now() - start) / 1000) % DURATION); requestAnimationFrame(loop); };
+  loop();
+});
+</script>
+</body>
+</html>
