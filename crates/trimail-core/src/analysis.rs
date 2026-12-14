@@ -1,17 +1,18 @@
 //! The analysis: reads the whole cached mailbox and proposes a tidy-up plan.
 //!
-//! This is the "expert who does the work": it groups the mail by sender,
-//! sorts each sender into a category (bank, bills, orders...), and proposes
-//! a folder per category and the moves that fill it. Nothing here touches
+//! This is the "expert who does the work": it groups the mail by sender
+//! organisation (every address of `mediamarkt.be` together), sorts each
+//! group into a category, and proposes the folder that receives it,
+//! reusing Thierry's own folders whenever one fits. Nothing here touches
 //! the mailbox: the plan is only a proposal that Thierry reviews, corrects
-//! and applies (ADR 0012).
+//! and applies (ADR 0012, ADR 0013).
 //!
 //! Safety rules, hard-coded on purpose:
-//! - people Thierry writes to stay in the inbox;
+//! - people Thierry writes to stay where they are, and so does his own mail;
 //! - flagged mail never moves;
-//! - recent unread mail from a person stays in the inbox;
-//! - the plan never deletes: old promotions are only *offered* for
-//!   Deleted Items, off by default, in a separate list.
+//! - only the inbox and the archive are tidied: mail he already filed stays;
+//! - the plan never deletes: the "À jeter" step only *offers* old promotions
+//!   (or senders he marked "À jeter") for Deleted Items.
 //!
 //! Thierry's corrections become [`Rule`]s, which win over every guess.
 
@@ -26,13 +27,17 @@ use crate::folders::MailFolder;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
-    /// People Thierry writes to: always kept in the inbox.
+    /// People Thierry writes to: kept where they are.
     People,
-    /// Banks, payments, insurance.
+    /// Banks and payments.
     Bank,
+    /// Insurance.
+    Insurance,
+    /// Health insurance funds, doctors, hospitals.
+    Health,
     /// Bills, subscriptions, utilities.
     Bills,
-    /// Public services, health insurance, taxes.
+    /// Public services and taxes.
     Admin,
     /// Orders and deliveries.
     Orders,
@@ -50,9 +55,11 @@ pub enum Category {
 
 impl Category {
     /// Every category, in display order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::People,
         Self::Bank,
+        Self::Insurance,
+        Self::Health,
         Self::Bills,
         Self::Admin,
         Self::Orders,
@@ -63,13 +70,16 @@ impl Category {
         Self::Unsorted,
     ];
 
-    /// Name of the proposed folder, or `None` when the mail stays put.
+    /// Name of the folder proposed when Thierry has none for it, or
+    /// `None` when the mail stays put.
     #[must_use]
     pub fn folder_name(self) -> Option<&'static str> {
         match self {
             Self::People | Self::Unsorted => None,
-            Self::Bank => Some("Banque & assurances"),
-            Self::Bills => Some("Factures & abonnements"),
+            Self::Bank => Some("Banque"),
+            Self::Insurance => Some("Assurances"),
+            Self::Health => Some("Santé & mutuelle"),
+            Self::Bills => Some("Factures"),
             Self::Admin => Some("Administration"),
             Self::Orders => Some("Achats & livraisons"),
             Self::Travel => Some("Voyages"),
@@ -89,28 +99,55 @@ impl Category {
         }
     }
 
-    /// Lower-case words that, found in an existing folder name, mean that
-    /// folder already plays this role.
+    /// Words that, found in one of Thierry's folder names, mean that
+    /// folder plays this role. Matched on whole words, accents removed.
     fn folder_hints(self) -> &'static [&'static str] {
         match self {
             Self::People | Self::Unsorted => &[],
-            Self::Bank => &["banque", "bank", "assurance"],
-            Self::Bills => &["facture", "invoice", "abonnement"],
-            Self::Admin => &["administration", "admin", "impot", "mutuelle", "mutualite"],
-            Self::Orders => &["achat", "commande", "livraison", "shopping"],
-            Self::Travel => &["voyage", "travel", "vacance"],
-            Self::Social => &["reseaux", "social"],
-            Self::Notifications => &["notification"],
-            Self::Newsletters => &["newsletter", "promo", "pub"],
+            Self::Bank => &["banque", "banques", "bank", "finances", "compte", "comptes"],
+            Self::Insurance => &["assurance", "assurances", "insurance"],
+            Self::Health => &["sante", "mutuelle", "mutualite", "medical", "medecin"],
+            Self::Bills => &["facture", "factures", "invoice", "invoices", "energie"],
+            Self::Admin => &[
+                "administration",
+                "administratif",
+                "admin",
+                "impots",
+                "impot",
+                "etat",
+            ],
+            Self::Orders => &[
+                "achat",
+                "achats",
+                "commande",
+                "commandes",
+                "livraison",
+                "livraisons",
+                "shopping",
+            ],
+            Self::Travel => &["voyage", "voyages", "travel", "vacances"],
+            Self::Social => &["reseaux", "social", "sociaux"],
+            Self::Notifications => &["notification", "notifications"],
+            Self::Newsletters => &[
+                "newsletter",
+                "newsletters",
+                "promo",
+                "promos",
+                "publicite",
+                "pub",
+            ],
         }
     }
 
-    /// Sender domains (or domain fragments) that mean this category.
+    /// Sender domains of this category. An entry with a dot is a domain,
+    /// matched exactly or as a parent (`ing.be` matches `mail.ing.be`, not
+    /// `fastspring.com`). An entry without a dot is a brand, matched as a
+    /// whole label of the domain (`amazon` matches `amazon.com.be`).
     fn domains(self) -> &'static [&'static str] {
         match self {
             Self::Bank => &[
                 "bnpparibasfortis",
-                "fortis",
+                "fortis.be",
                 "belfius",
                 "ing.be",
                 "ing.com",
@@ -119,29 +156,62 @@ impl Category {
                 "argenta",
                 "crelan",
                 "keytrade",
+                "keytradebank",
                 "beobank",
                 "fintro",
                 "hellobank",
-                "bpost.be",
                 "paypal",
                 "revolut",
                 "wise.com",
-                "n26",
+                "n26.com",
+                "bancontact",
+                "payconiq",
                 "visa",
                 "mastercard",
+                "americanexpress",
+                "bpostbank",
+                "vdk.be",
+                "europabank",
+            ],
+            Self::Insurance => &[
                 "axa",
                 "ethias",
                 "ag.be",
                 "aginsurance",
                 "allianz",
                 "baloise",
-                "dkv",
+                "dkv.be",
+                "pv.be",
+                "vivium",
+                "federale.be",
+                "touring.be",
+                "europ-assistance",
+                "corona-direct",
+                "yuzzu",
+            ],
+            Self::Health => &[
+                "solidaris",
+                "partenamut",
+                "mc.be",
+                "helan",
+                "mutualite",
+                "mutualites-libres",
+                "mloz.be",
+                "lamutuellelibre",
+                "mutsoc.be",
+                "doctoranytime",
+                "doctena",
+                "mynexuzhealth",
+                "chu",
+                "chr",
+                "chuliege",
+                "inami.fgov.be",
             ],
             Self::Bills => &[
                 "proximus",
                 "orange.be",
                 "telenet",
-                "voo.be",
+                "voo",
                 "engie",
                 "luminus",
                 "totalenergies",
@@ -150,12 +220,17 @@ impl Category {
                 "scarlet",
                 "base.be",
                 "edpnet",
+                "swde",
+                "cile.be",
+                "ores.be",
+                "resa.be",
+                "fluvius",
                 "netflix",
                 "spotify",
                 "disneyplus",
                 "deezer",
-                "swde",
-                "cile.be",
+                "mobilevikings",
+                "digi.be",
             ],
             Self::Admin => &[
                 "belgium.be",
@@ -164,19 +239,14 @@ impl Category {
                 "myminfin",
                 "ebox",
                 "itsme",
-                "mutualite",
-                "solidaris",
-                "partenamut",
-                "mc.be",
-                "helan",
-                "onem",
-                "inami",
+                "onem.be",
                 "wallonie.be",
-                "commune",
-                "socialsecurity",
-                "mypension",
-                "service-public",
-                "gouv",
+                "socialsecurity.be",
+                "mypension.be",
+                "service-public.fr",
+                "gouv.fr",
+                "irisbox",
+                "mycareer.be",
             ],
             Self::Orders => &[
                 "amazon",
@@ -201,12 +271,25 @@ impl Category {
                 "gls",
                 "dpd",
                 "bpost",
+                "mailbpost",
                 "colissimo",
                 "mondialrelay",
                 "cdiscount",
                 "lidl",
                 "aldi",
                 "colruyt",
+                "brico",
+                "hubo",
+                "gamma.be",
+                "emma-matelas",
+                "sosav",
+                "paddle.com",
+                "fastspring.com",
+                "instant-gaming",
+                "leboncoin",
+                "2ememain",
+                "torfs",
+                "jbc",
             ],
             Self::Travel => &[
                 "booking.com",
@@ -215,19 +298,20 @@ impl Category {
                 "ryanair",
                 "brusselsairlines",
                 "tuifly",
-                "tui.",
+                "tui",
                 "easyjet",
                 "transavia",
                 "sncb",
                 "belgiantrain",
                 "eurostar",
-                "thalys",
                 "flixbus",
                 "trivago",
                 "hotels.com",
                 "accor",
                 "europcar",
                 "sixt",
+                "charleroi-airport",
+                "brusselsairport",
             ],
             Self::Social => &[
                 "facebook",
@@ -240,24 +324,23 @@ impl Category {
                 "pinterest",
                 "snapchat",
                 "reddit",
+                "redditmail",
                 "discord",
                 "youtube",
                 "whatsapp",
                 "messenger",
                 "tumblr",
-                "mastodon",
                 "bsky",
                 "threads.net",
+                "quora",
             ],
             Self::Notifications => &[
                 "github.com",
-                "gitlab",
+                "gitlab.com",
                 "google.com",
-                "accounts.google",
                 "microsoft.com",
                 "live.com",
                 "apple.com",
-                "icloud.com",
                 "dropbox",
                 "vercel",
                 "supabase",
@@ -270,47 +353,65 @@ impl Category {
                 "steampowered",
                 "epicgames",
                 "playstation",
+                "sony.com",
                 "xbox",
                 "nintendo",
+                "myedenred",
+                "edenred",
+                "sodexo",
+                "pluxee",
             ],
             Self::People | Self::Newsletters | Self::Unsorted => &[],
         }
     }
 
-    /// Words of a subject line that mean this category.
+    /// Words of a subject line that mean this category (accents removed).
     fn subject_words(self) -> &'static [&'static str] {
         match self {
-            Self::Bank => &["extrait de compte", "virement", "domiciliation", "relevé"],
+            Self::Bank => &[
+                "extrait de compte",
+                "virement",
+                "domiciliation",
+                "releve de compte",
+            ],
+            Self::Insurance => &["sinistre", "police d'assurance", "avis d'echeance"],
+            Self::Health => &["remboursement de soins", "mutuelle", "rendez-vous medical"],
             Self::Bills => &[
                 "facture",
                 "invoice",
                 "votre abonnement",
-                "reçu de paiement",
+                "recu de paiement",
                 "receipt",
             ],
-            Self::Admin => &["avertissement-extrait de rôle", "déclaration", "impôt"],
+            Self::Admin => &[
+                "avertissement-extrait de role",
+                "declaration",
+                "impot",
+                "my ebox",
+            ],
             Self::Orders => &[
                 "votre commande",
                 "your order",
                 "commande n",
                 "livraison",
-                "expédié",
+                "expedie",
                 "shipped",
                 "colis",
                 "suivi de",
+                "order confirmation",
             ],
             Self::Travel => &[
-                "réservation",
+                "reservation",
                 "booking confirmation",
                 "carte d'embarquement",
                 "e-ticket",
             ],
             Self::Notifications => &[
-                "code de vérification",
+                "code de verification",
                 "verification code",
                 "connexion",
                 "sign-in",
-                "sécurité",
+                "securite",
                 "security alert",
                 "mot de passe",
                 "password",
@@ -319,11 +420,11 @@ impl Category {
                 "newsletter",
                 "promo",
                 "soldes",
-                "% de réduction",
+                "% de reduction",
                 "offre",
                 "black friday",
                 "unsubscribe",
-                "désabonner",
+                "desabonner",
             ],
             Self::People | Self::Social | Self::Unsorted => &[],
         }
@@ -334,12 +435,14 @@ impl Category {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Target {
-    /// Keep the mail where it is (usually the inbox).
+    /// Do not touch: the mail stays where it is.
     Keep,
-    /// File it in a category's folder.
+    /// File it where the category goes.
     Category(Category),
-    /// File it in a folder Thierry names (created when missing).
+    /// File it in this folder (one of Thierry's, or a new one).
     Folder(String),
+    /// Offer it in the "À jeter" step (Deleted Items, never for good).
+    Trash,
 }
 
 /// One of Thierry's corrections, remembered for every later analysis.
@@ -352,15 +455,14 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// Whether this rule covers `address` (case-insensitive).
+    /// Whether this rule covers `address` (case-insensitive). A domain rule
+    /// covers its sub-domains too.
     #[must_use]
     pub fn matches(&self, address: &str) -> bool {
         let address = address.to_lowercase();
         let pattern = self.sender.trim().to_lowercase();
         if let Some(domain) = pattern.strip_prefix('@') {
-            address
-                .rsplit_once('@')
-                .is_some_and(|(_, d)| d == domain || d.ends_with(&format!(".{domain}")))
+            !domain.is_empty() && domain_matches(domain_of(&address), domain)
         } else {
             !pattern.is_empty() && address == pattern
         }
@@ -395,20 +497,23 @@ impl Destination {
     }
 }
 
-/// All the mail of one sender, as the plan sees it.
+/// All the mail of one sender organisation, as the plan sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SenderGroup {
-    /// Sender address, lower case.
+    /// Group key: `@domain.be` for an organisation, or a full address for
+    /// a person on a public mail service (gmail, hotmail...).
     pub address: String,
     /// Display name, when known.
     pub name: Option<String>,
+    /// The addresses of the group, most frequent first.
+    pub addresses: Vec<String>,
     /// Category chosen.
     pub category: Category,
     /// Why, in French, shown to Thierry.
     pub reason: String,
     /// The category comes from one of Thierry's rules.
     pub from_rule: bool,
-    /// Messages from this sender, every folder included.
+    /// Messages in the group, every folder included.
     pub total: usize,
     /// Unread messages.
     pub unread: usize,
@@ -416,8 +521,12 @@ pub struct SenderGroup {
     pub last_received: Option<String>,
     /// Where its movable mail goes, `None` when it stays put.
     pub destination: Option<Destination>,
-    /// Ids of the messages the plan moves.
+    /// Why the mail that does not move stays, in French.
+    pub stay_note: Option<String>,
+    /// Messages the "À ranger" step moves.
     pub moves: Vec<PlannedMove>,
+    /// Messages the "À jeter" step offers for Deleted Items.
+    pub cleanup: Vec<PlannedMove>,
 }
 
 /// One message the plan moves.
@@ -436,27 +545,55 @@ pub struct Plan {
     pub analysed: usize,
     /// Folders to create before moving.
     pub new_folders: Vec<String>,
-    /// Senders, biggest first.
+    /// Groups, biggest first.
     pub groups: Vec<SenderGroup>,
-    /// Messages moved in total.
+    /// Messages moved in total by the "À ranger" step.
     pub move_count: usize,
     /// Messages per category, every folder included.
     pub by_category: Vec<(Category, usize)>,
-    /// Old promotions that *could* go to Deleted Items: never applied
-    /// unless Thierry ticks them himself.
-    pub optional_cleanup: Vec<PlannedMove>,
+    /// Messages offered by the "À jeter" step, all groups together.
+    pub cleanup_count: usize,
 }
 
-/// Mail received before this many days counts as old for the optional
-/// clean-up of promotions.
+/// Mail received before this many days counts as old for the clean-up of
+/// promotions.
 pub const OLD_PROMO_DAYS: i64 = 365;
-
-/// Unread mail from a person stays in the inbox for this many days.
-pub const RECENT_DAYS: i64 = 30;
 
 /// Folders whose mail the plan may move: the inbox and the archive. Mail
 /// Thierry already filed elsewhere is his choice and stays.
 const MOVABLE: [&str; 2] = ["inbox", "archive"];
+
+/// Public mail services: an address there is a person, not an
+/// organisation, so it is grouped on its own.
+const PERSONAL_DOMAINS: [&str; 22] = [
+    "gmail.com",
+    "googlemail.com",
+    "hotmail.com",
+    "hotmail.be",
+    "hotmail.fr",
+    "outlook.com",
+    "outlook.be",
+    "outlook.fr",
+    "live.com",
+    "live.be",
+    "live.fr",
+    "msn.com",
+    "yahoo.com",
+    "yahoo.fr",
+    "icloud.com",
+    "me.com",
+    "proton.me",
+    "protonmail.com",
+    "skynet.be",
+    "telenet.be",
+    "voo.be",
+    "gmx.com",
+];
+
+/// Two-label public suffixes, so `amazon.com.be` is one organisation.
+const SECOND_LEVEL: [&str; 8] = [
+    "com.be", "co.uk", "org.uk", "com.au", "co.jp", "com.br", "co.nz", "ac.be",
+];
 
 fn domain_of(address: &str) -> &str {
     address.rsplit_once('@').map_or("", |(_, d)| d)
@@ -464,6 +601,61 @@ fn domain_of(address: &str) -> &str {
 
 fn local_of(address: &str) -> &str {
     address.rsplit_once('@').map_or(address, |(l, _)| l)
+}
+
+/// `domain` is `parent` or one of its sub-domains.
+fn domain_matches(domain: &str, parent: &str) -> bool {
+    domain == parent
+        || domain
+            .strip_suffix(parent)
+            .is_some_and(|head| head.ends_with('.'))
+}
+
+/// Whether a domain belongs to an entry of [`Category::domains`].
+fn domain_hit(domain: &str, entry: &str) -> bool {
+    if entry.contains('.') {
+        domain_matches(domain, entry)
+    } else {
+        domain.split('.').any(|label| label == entry)
+    }
+}
+
+/// The organisation behind a domain: `news-be.mediamarkt.be` and
+/// `mediamarkt.be` are both `mediamarkt.be`.
+#[must_use]
+pub fn organisation(domain: &str) -> String {
+    let labels: Vec<&str> = domain.split('.').filter(|l| !l.is_empty()).collect();
+    let last_two = labels
+        .len()
+        .checked_sub(2)
+        .and_then(|i| labels.get(i..))
+        .map(|pair| pair.join("."));
+    let keep = if last_two.is_some_and(|p| SECOND_LEVEL.contains(&p.as_str())) {
+        3
+    } else {
+        2
+    };
+    labels
+        .get(labels.len().saturating_sub(keep)..)
+        .unwrap_or_default()
+        .join(".")
+}
+
+fn is_personal_domain(domain: &str) -> bool {
+    PERSONAL_DOMAINS.contains(&domain)
+}
+
+/// The group a sender belongs to: its organisation, or itself on a public
+/// mail service.
+#[must_use]
+pub fn group_key(address: &str) -> String {
+    let address = address.trim().to_lowercase();
+    let domain = domain_of(&address);
+    if domain.is_empty() || is_personal_domain(domain) {
+        address
+    } else {
+        format!("@{}", organisation(domain))
+    }
 }
 
 /// Lower-case, accents removed, for folder-name and subject matching.
@@ -480,6 +672,96 @@ fn fold(text: &str) -> String {
             other => other,
         })
         .collect()
+}
+
+/// A folder name without its leading number (`09 Newsletters` →
+/// `newsletters`), folded.
+fn bare_name(name: &str) -> String {
+    fold(name)
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | '.' | '-' | '_'))
+        .trim()
+        .to_owned()
+}
+
+fn words(name: &str) -> Vec<String> {
+    bare_name(name)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Folders that hold mail "for later" rather than by subject: what is in
+/// them says nothing about where a sender belongs.
+fn is_catch_all(name: &str) -> bool {
+    let bare = bare_name(name);
+    bare.starts_with("a verifier")
+        || bare.starts_with("trimail")
+        || matches!(
+            bare.as_str(),
+            "archive"
+                | "archives"
+                | "junk"
+                | "infected items"
+                | "elements infectes"
+                | "historique des conversations"
+                | "conversation history"
+                | "notes"
+                | "abonnements rss"
+                | "rss feeds"
+                | "rss subscriptions"
+                | "a trier"
+                | "divers"
+        )
+}
+
+/// Full path of every folder (`02 Assurances / Ethias`), and whether it
+/// sits in a catch-all folder at any level.
+#[must_use]
+pub fn folder_paths(folders: &[MailFolder]) -> HashMap<String, (String, bool)> {
+    let by_id: HashMap<&str, &MailFolder> = folders.iter().map(|f| (f.id.as_str(), f)).collect();
+    folders
+        .iter()
+        .map(|f| {
+            let mut parts = vec![f.name.as_str()];
+            let mut catch_all = f.well_known.is_some() || is_catch_all(&f.name);
+            let mut parent = f.parent_id.as_deref();
+            while let Some(p) = parent.and_then(|id| by_id.get(id)) {
+                if parts.len() >= 32 {
+                    break;
+                }
+                parts.push(p.name.as_str());
+                catch_all |= is_catch_all(&p.name);
+                parent = p.parent_id.as_deref();
+            }
+            parts.reverse();
+            (f.id.clone(), (parts.join(" / "), catch_all))
+        })
+        .collect()
+}
+
+/// The folder where Thierry already files most of a group's mail, when
+/// he clearly does: at least two messages and more than half of what he
+/// filed by hand. Catch-all folders do not count.
+fn learned_folder<'a>(
+    mail: &[&MessageMeta],
+    paths: &'a HashMap<String, (String, bool)>,
+) -> Option<(&'a str, &'a str, usize)> {
+    let mut tally: HashMap<&str, usize> = HashMap::new();
+    let mut filed = 0;
+    for m in mail {
+        if let Some((id, (_, false))) = paths.get_key_value(m.folder_id.as_str()) {
+            *tally.entry(id.as_str()).or_default() += 1;
+            filed += 1;
+        }
+    }
+    let (id, n) = tally
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(a.0)))?;
+    (n >= 2 && n * 2 > filed).then(|| {
+        let (key, (path, _)) = paths.get_key_value(id)?;
+        Some((key.as_str(), path.as_str(), n))
+    })?
 }
 
 /// Days since the Unix epoch of an ISO 8601 date (`2026-12-14...`).
@@ -521,42 +803,76 @@ pub fn today_iso() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Guesses the category of one sender from its address, name and subjects.
-fn guess(address: &str, subjects: &[&str], mostly_other: bool) -> (Category, String) {
-    let domain = domain_of(address);
-    for category in Category::ALL {
-        if let Some(hit) = category.domains().iter().find(|d| domain.contains(*d)) {
-            return (category, format!("expéditeur reconnu ({hit})"));
+/// Whether an address looks sent by a machine or a service desk.
+fn looks_automatic(local: &str) -> bool {
+    [
+        "noreply",
+        "no-reply",
+        "no_reply",
+        "donotreply",
+        "notification",
+        "alert",
+        "notify",
+        "info",
+        "service",
+        "support",
+        "contact",
+        "factur",
+        "invoice",
+        "billing",
+        "newsletter",
+        "news",
+        "mailer",
+        "webmaster",
+    ]
+    .iter()
+    .any(|w| local.contains(w))
+}
+
+/// Guesses the category of one group from its addresses and subjects.
+fn guess(addresses: &[String], subjects: &[&str], mostly_other: bool) -> (Category, String) {
+    for address in addresses {
+        let domain = domain_of(address);
+        // On a public mail service an address is a person, whatever else
+        // its provider sells.
+        if is_personal_domain(domain) && !looks_automatic(local_of(address)) {
+            continue;
+        }
+        for category in Category::ALL {
+            if let Some(hit) = category.domains().iter().find(|d| domain_hit(domain, d)) {
+                return (category, format!("expéditeur reconnu ({hit})"));
+            }
         }
     }
     let folded: Vec<String> = subjects.iter().map(|s| fold(s)).collect();
     let mut best: Option<(Category, usize)> = None;
     for category in Category::ALL {
-        let words = category.subject_words();
         let hits = folded
             .iter()
-            .filter(|s| words.iter().any(|w| s.contains(&fold(w))))
+            .filter(|s| category.subject_words().iter().any(|w| s.contains(*w)))
             .count();
         if hits * 2 > folded.len() && best.is_none_or(|(_, b)| hits > b) {
             best = Some((category, hits));
         }
     }
-    if let Some((category, _)) = best {
-        return (category, "objet des messages".to_owned());
+    if let Some((category, hits)) = best {
+        return (
+            category,
+            format!("objet de {hits} mail(s) sur {}", folded.len()),
+        );
     }
-    let local = local_of(address);
-    let bulk = [
-        "newsletter",
-        "news",
-        "promo",
-        "marketing",
-        "offre",
-        "info",
-        "hello",
-        "deals",
-    ];
-    if bulk.iter().any(|w| local.contains(w)) {
+    let bulk = ["newsletter", "news", "promo", "marketing", "offre", "deals"];
+    if addresses
+        .iter()
+        .any(|a| bulk.iter().any(|w| local_of(a).contains(w)))
+    {
         return (Category::Newsletters, "adresse d'envoi en masse".to_owned());
+    }
+    if mostly_other {
+        return (
+            Category::Newsletters,
+            "classé « Autres » par Outlook".to_owned(),
+        );
     }
     let robot = [
         "noreply",
@@ -567,41 +883,123 @@ fn guess(address: &str, subjects: &[&str], mostly_other: bool) -> (Category, Str
         "alert",
         "notify",
     ];
-    if robot.iter().any(|w| local.contains(w)) {
-        if mostly_other {
-            return (
-                Category::Newsletters,
-                "envoi automatique classé « Autres » par Outlook".to_owned(),
-            );
-        }
+    if addresses
+        .iter()
+        .any(|a| robot.iter().any(|w| local_of(a).contains(w)))
+    {
         return (Category::Notifications, "envoi automatique".to_owned());
-    }
-    if mostly_other {
-        return (
-            Category::Newsletters,
-            "classé « Autres » par Outlook".to_owned(),
-        );
     }
     (
         Category::Unsorted,
-        "rien de reconnu : laissé en place".to_owned(),
+        "expéditeur inconnu de TriMail : laissé en place, corrige-le pour qu'il apprenne"
+            .to_owned(),
     )
 }
 
-/// Finds an existing top-level folder that already plays the role of
-/// `category`, so the plan builds on Thierry's structure.
-fn existing_folder(folders: &[MailFolder], name: &str, hints: &[&str]) -> Option<MailFolder> {
-    let wanted = fold(name);
-    folders
+/// Finds one of Thierry's folders for `name`: first the same name (numbers
+/// ignored), then, for a category, the folder whose name holds the most
+/// hints of that category and no more of another.
+fn existing_folder(
+    folders: &[MailFolder],
+    name: &str,
+    category: Option<Category>,
+) -> Option<MailFolder> {
+    let wanted = bare_name(name);
+    if let Some(found) = folders
         .iter()
-        .find(|f| f.well_known.is_none() && fold(&f.name) == wanted)
-        .or_else(|| {
-            folders.iter().find(|f| {
-                let folded = fold(&f.name);
-                f.well_known.is_none() && hints.iter().any(|h| folded.contains(h))
+        .find(|f| f.well_known.is_none() && bare_name(&f.name) == wanted)
+    {
+        return Some(found.clone());
+    }
+    let category = category?;
+    let hints = category.folder_hints();
+    let mut best: Option<(&MailFolder, usize)> = None;
+    for folder in folders.iter().filter(|f| f.well_known.is_none()) {
+        let w = words(&folder.name);
+        let score = w.iter().filter(|w| hints.contains(&w.as_str())).count();
+        if score == 0 {
+            continue;
+        }
+        // A folder whose name fits another category better is not this one's.
+        let rival = Category::ALL
+            .iter()
+            .filter(|c| **c != category)
+            .map(|c| {
+                w.iter()
+                    .filter(|w| c.folder_hints().contains(&w.as_str()))
+                    .count()
             })
-        })
-        .cloned()
+            .max()
+            .unwrap_or(0);
+        if rival > score {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((b, s)) => score > s || (score == s && folder.total > b.total),
+        };
+        if better {
+            best = Some((folder, score));
+        }
+    }
+    best.map(|(f, _)| f.clone())
+}
+
+/// What one group's rule or guess decides.
+struct Decision {
+    category: Category,
+    reason: String,
+    /// Folder name, and the category whose folders may stand in for it.
+    folder: Option<(String, Option<Category>)>,
+    from_rule: bool,
+    trash_all: bool,
+}
+
+fn decide(
+    rule: Option<&Rule>,
+    is_person: bool,
+    addresses: &[String],
+    subjects: &[&str],
+    mostly_other: bool,
+) -> Decision {
+    let by_rule = |category, reason: &str, folder, trash_all| Decision {
+        category,
+        reason: reason.to_owned(),
+        folder,
+        from_rule: true,
+        trash_all,
+    };
+    match rule.map(|r| &r.target) {
+        Some(Target::Keep) => by_rule(Category::People, "ta règle : ne pas toucher", None, false),
+        Some(Target::Trash) => by_rule(Category::Newsletters, "ta règle : à jeter", None, true),
+        Some(Target::Category(c)) => by_rule(
+            *c,
+            "ta règle",
+            c.folder_name().map(|n| (n.to_owned(), Some(*c))),
+            false,
+        ),
+        Some(Target::Folder(name)) => {
+            let (c, _) = guess(addresses, subjects, mostly_other);
+            by_rule(c, "ta règle", Some((name.clone(), None)), false)
+        }
+        None if is_person => Decision {
+            category: Category::People,
+            reason: "tu lui écris : ne bouge pas".to_owned(),
+            folder: None,
+            from_rule: false,
+            trash_all: false,
+        },
+        None => {
+            let (c, why) = guess(addresses, subjects, mostly_other);
+            Decision {
+                category: c,
+                reason: why,
+                folder: c.folder_name().map(|n| (n.to_owned(), Some(c))),
+                from_rule: false,
+                trash_all: false,
+            }
+        }
+    }
 }
 
 /// Builds the plan.
@@ -609,6 +1007,7 @@ fn existing_folder(folders: &[MailFolder], name: &str, hints: &[&str]) -> Option
 /// `messages` is every cached message, `folders` the mailbox tree, `rules`
 /// Thierry's corrections and `today` an ISO date (`2026-12-14`).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn analyse(
     messages: &[MessageMeta],
     folders: &[MailFolder],
@@ -620,6 +1019,10 @@ pub fn analyse(
         .iter()
         .filter_map(|f| f.well_known.as_deref().map(|w| (f.id.as_str(), w)))
         .collect();
+    let names: HashMap<&str, &str> = folders
+        .iter()
+        .map(|f| (f.id.as_str(), f.name.as_str()))
+        .collect();
     // A message synced from a well-known folder carries its name; one moved
     // by TriMail carries the folder id. Both are mapped to the name.
     let role = |folder_id: &str| -> String {
@@ -628,101 +1031,153 @@ pub fn analyse(
             .map_or_else(|| folder_id.to_owned(), |w| (*w).to_owned())
     };
 
-    let people: HashSet<String> = messages
+    let sent: Vec<&MessageMeta> = messages
         .iter()
         .filter(|m| role(&m.folder_id) == "sentitems")
+        .collect();
+    let me: HashSet<String> = sent
+        .iter()
+        .filter_map(|m| m.from.as_ref().map(|f| f.to_lowercase()))
+        .collect();
+    let people: HashSet<String> = sent
+        .iter()
         .flat_map(|m| m.to.iter().map(|a| a.to_lowercase()))
+        .filter(|a| !me.contains(a))
         .collect();
 
-    let mut by_sender: BTreeMap<String, Vec<&MessageMeta>> = BTreeMap::new();
+    // Group by organisation; a person Thierry writes to stays on their own.
+    let mut by_group: BTreeMap<String, Vec<&MessageMeta>> = BTreeMap::new();
     for message in messages {
         let Some(from) = &message.from else { continue };
-        let role = role(&message.folder_id);
-        if matches!(role.as_str(), "sentitems" | "drafts") {
+        let from = from.to_lowercase();
+        if me.contains(&from) || matches!(role(&message.folder_id).as_str(), "sentitems" | "drafts")
+        {
             continue;
         }
-        by_sender
-            .entry(from.to_lowercase())
-            .or_default()
-            .push(message);
+        let key = if people.contains(&from) {
+            from
+        } else {
+            group_key(&from)
+        };
+        by_group.entry(key).or_default().push(message);
     }
 
+    let paths = folder_paths(folders);
+    // "00 À vérifier" and the like are waiting rooms: their mail is sorted
+    // like the inbox's.
+    let to_sort: HashSet<&str> = folders
+        .iter()
+        .filter(|f| {
+            paths.get(&f.id).is_some_and(|(path, _)| {
+                path.split(" / ").any(|part| {
+                    let bare = bare_name(part);
+                    bare.starts_with("a verifier") || bare.starts_with("a trier")
+                })
+            })
+        })
+        .map(|f| f.id.as_str())
+        .collect();
+    let path_of = |id: &str| paths.get(id).map(|(p, _)| p.clone());
     let mut destinations: HashMap<String, Destination> = HashMap::new();
-    let mut destination_for = |name: &str, hints: &[&str]| -> Destination {
+    let mut destination_for = |name: &str, category: Option<Category>| -> Destination {
+        let wanted = fold(name.trim());
         destinations
-            .entry(fold(name))
-            .or_insert_with(|| match existing_folder(folders, name, hints) {
-                Some(found) => Destination::Existing {
-                    id: found.id,
-                    name: found.name,
-                },
-                None => Destination::New {
-                    name: name.to_owned(),
-                },
+            .entry(bare_name(name))
+            .or_insert_with(|| {
+                // A full path, as the "Corriger" menu sends it.
+                if let Some((id, (path, _))) = paths.iter().find(|(_, (p, _))| fold(p) == wanted) {
+                    return Destination::Existing {
+                        id: id.clone(),
+                        name: path.clone(),
+                    };
+                }
+                match existing_folder(folders, name, category) {
+                    Some(found) => Destination::Existing {
+                        name: path_of(&found.id).unwrap_or(found.name),
+                        id: found.id,
+                    },
+                    None => Destination::New {
+                        name: name.to_owned(),
+                    },
+                }
             })
             .clone()
     };
 
     let mut groups = Vec::new();
     let mut counts: BTreeMap<Category, usize> = BTreeMap::new();
-    let mut optional_cleanup = Vec::new();
-    for (address, mail) in by_sender {
-        let rule = rules.iter().rev().find(|r| r.matches(&address));
+    for (key, mail) in by_group {
+        let mut tally: Vec<(String, usize)> = Vec::new();
+        for m in &mail {
+            let a = m.from.as_deref().unwrap_or_default().to_lowercase();
+            match tally.iter_mut().find(|(x, _)| *x == a) {
+                Some((_, n)) => *n += 1,
+                None => tally.push((a, 1)),
+            }
+        }
+        tally.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let addresses: Vec<String> = tally.into_iter().map(|(a, _)| a).collect();
+
+        // The newest rule covering the group or one of its addresses wins.
+        let rule = rules.iter().rev().find(|r| {
+            r.sender.trim().eq_ignore_ascii_case(&key) || addresses.iter().any(|a| r.matches(a))
+        });
         let subjects: Vec<&str> = mail.iter().filter_map(|m| m.subject.as_deref()).collect();
         let mostly_other = mail.iter().filter(|m| m.other).count() * 2 > mail.len();
-        let (category, reason, target_name, from_rule) = match rule.map(|r| &r.target) {
-            Some(Target::Keep) => (Category::People, "ta règle : garder".to_owned(), None, true),
-            Some(Target::Category(c)) => (
-                *c,
-                "ta règle".to_owned(),
-                c.folder_name().map(str::to_owned),
-                true,
-            ),
-            Some(Target::Folder(name)) => (
-                Category::Unsorted,
-                "ta règle".to_owned(),
-                Some(name.clone()),
-                true,
-            ),
-            None if people.contains(&address) => (
-                Category::People,
-                "tu lui écris : reste dans la boîte de réception".to_owned(),
-                None,
-                false,
-            ),
-            None => {
-                let (c, why) = guess(&address, &subjects, mostly_other);
-                (c, why, c.folder_name().map(str::to_owned), false)
-            }
+        let mut decision = decide(
+            rule,
+            people.contains(&key),
+            &addresses,
+            &subjects,
+            mostly_other,
+        );
+        *counts.entry(decision.category).or_default() += mail.len();
+        // Where Thierry already files this sender beats a guess, never a rule.
+        let learned = if decision.from_rule {
+            None
+        } else {
+            learned_folder(&mail, &paths)
         };
-        *counts.entry(category).or_default() += mail.len();
-        let destination = target_name.map(|name| {
-            let hints = if from_rule && matches!(rule.map(|r| &r.target), Some(Target::Folder(_))) {
-                &[][..]
-            } else {
-                category.folder_hints()
-            };
-            destination_for(&name, hints)
-        });
+        let destination = match learned {
+            Some((id, path, n)) => {
+                decision.reason = format!("tu en as déjà rangé {n} dans « {path} »");
+                Some(Destination::Existing {
+                    id: id.to_owned(),
+                    name: path.to_owned(),
+                })
+            }
+            None => decision
+                .folder
+                .as_ref()
+                .map(|(name, cat)| destination_for(name, *cat)),
+        };
 
         let mut moves = Vec::new();
+        let mut flagged = 0;
+        let mut in_place = 0;
+        let mut elsewhere: BTreeMap<String, usize> = BTreeMap::new();
         if let Some(dest) = &destination {
             for m in &mail {
-                let here = role(&m.folder_id);
                 let already = match dest {
                     Destination::Existing { id, .. } => &m.folder_id == id,
                     Destination::New { .. } => false,
                 };
-                let recent = m
-                    .received
-                    .as_deref()
-                    .and_then(day_number)
-                    .is_some_and(|d| today - d <= RECENT_DAYS);
-                let keep = m.flagged
-                    || already
-                    || !MOVABLE.contains(&here.as_str())
-                    || (!m.is_read && recent && category == Category::People);
-                if !keep {
+                if m.flagged {
+                    flagged += 1;
+                } else if already {
+                    in_place += 1;
+                } else if !MOVABLE.contains(&role(&m.folder_id).as_str())
+                    && !to_sort.contains(m.folder_id.as_str())
+                {
+                    let name = path_of(&m.folder_id).unwrap_or_else(|| {
+                        names
+                            .get(m.folder_id.as_str())
+                            .copied()
+                            .unwrap_or("un autre dossier")
+                            .to_owned()
+                    });
+                    *elsewhere.entry(name).or_default() += 1;
+                } else {
                     moves.push(PlannedMove {
                         id: m.id.clone(),
                         from_folder: m.folder_id.clone(),
@@ -730,32 +1185,58 @@ pub fn analyse(
                 }
             }
         }
-        if category == Category::Newsletters && !from_rule {
+
+        let mut cleanup = Vec::new();
+        let promos = decision.category == Category::Newsletters && !decision.from_rule;
+        if decision.trash_all || promos {
             for m in &mail {
                 let old = m
                     .received
                     .as_deref()
                     .and_then(day_number)
                     .is_some_and(|d| today - d > OLD_PROMO_DAYS);
-                if old && !m.flagged && role(&m.folder_id) != "deleteditems" {
-                    optional_cleanup.push(PlannedMove {
+                let quarantined = names
+                    .get(m.folder_id.as_str())
+                    .is_some_and(|n| bare_name(n).starts_with("trimail"));
+                if (decision.trash_all || old)
+                    && !m.flagged
+                    && !quarantined
+                    && role(&m.folder_id) != "deleteditems"
+                {
+                    cleanup.push(PlannedMove {
                         id: m.id.clone(),
                         from_folder: m.folder_id.clone(),
                     });
                 }
             }
         }
+
+        let mut notes = Vec::new();
+        if in_place > 0 {
+            notes.push(format!("{in_place} déjà dans le bon dossier"));
+        }
+        for (name, n) in &elsewhere {
+            notes.push(format!("{n} déjà rangé(s) par toi dans « {name} »"));
+        }
+        if flagged > 0 {
+            notes.push(format!("{flagged} avec drapeau"));
+        }
+        let stay_note = (!notes.is_empty()).then(|| notes.join(", "));
+
         groups.push(SenderGroup {
             name: mail.iter().find_map(|m| m.from_name.clone()),
-            category,
-            reason,
-            from_rule,
+            addresses,
+            category: decision.category,
+            reason: decision.reason,
+            from_rule: decision.from_rule,
             total: mail.len(),
             unread: mail.iter().filter(|m| !m.is_read).count(),
             last_received: mail.iter().filter_map(|m| m.received.clone()).max(),
             destination,
+            stay_note,
             moves,
-            address,
+            cleanup,
+            address: key,
         });
     }
     groups.sort_by(|a, b| {
@@ -784,8 +1265,8 @@ pub fn analyse(
             .map(|c| (*c, counts.get(c).copied().unwrap_or(0)))
             .filter(|(_, n)| *n > 0)
             .collect(),
+        cleanup_count: groups.iter().map(|g| g.cleanup.len()).sum(),
         groups,
-        optional_cleanup,
     }
 }
 
@@ -819,6 +1300,30 @@ mod tests {
         }
     }
 
+    /// Folder names seen in Thierry's mailbox (names only, no mail).
+    fn thierry_folders() -> Vec<MailFolder> {
+        vec![
+            folder("F02", "02 Assurances", None),
+            folder("F03", "03 Santé & Mutuelle", None),
+            folder("F06", "06 Achats & Garanties", None),
+            folder("F09", "09 Newsletters & Abonnements", None),
+        ]
+    }
+
+    fn group<'a>(plan: &'a Plan, key: &str) -> &'a SenderGroup {
+        plan.groups
+            .iter()
+            .find(|g| g.address == key)
+            .unwrap_or_else(|| panic!("no group {key}"))
+    }
+
+    fn dest(plan: &Plan, key: &str) -> Option<String> {
+        group(plan, key)
+            .destination
+            .as_ref()
+            .map(|d| d.name().to_owned())
+    }
+
     const TODAY: &str = "2026-12-14";
 
     #[test]
@@ -831,76 +1336,272 @@ mod tests {
     }
 
     #[test]
-    fn known_senders_get_a_new_folder() {
+    fn brands_match_whole_labels_not_substrings() {
+        // Case 1: fastspring.com and instant-gaming.com are not ING.
+        assert!(!domain_hit("fastspring.com", "ing.com"));
+        assert!(!domain_hit("email.instant-gaming.com", "ing.com"));
+        assert!(domain_hit("mail.ing.com", "ing.com"));
+        assert!(domain_hit("amazon.com.be", "amazon"));
+        assert!(!domain_hit("notamazon.be", "amazon"));
         let messages = vec![
             mail(
                 "1",
                 "inbox",
-                "info@amazon.com.be",
-                "Votre commande",
+                "mailer@fastspring.com",
+                "Your order",
                 "2026-12-01",
             ),
-            mail("2", "inbox", "info@amazon.com.be", "Expédié", "2026-12-02"),
+            mail(
+                "2",
+                "inbox",
+                "noreply@email.instant-gaming.com",
+                "Commande",
+                "2026-12-01",
+            ),
+            mail("3", "inbox", "service@paypal.be", "Paiement", "2026-12-01"),
+            mail("4", "inbox", "noreply@bpost.be", "Colis", "2026-12-01"),
         ];
-        let plan = analyse(&messages, &[], &[], TODAY);
-        assert_eq!(plan.new_folders, vec!["Achats & livraisons".to_owned()]);
-        assert_eq!(plan.move_count, 2);
-        assert_eq!(plan.groups[0].category, Category::Orders);
-    }
-
-    #[test]
-    fn existing_folder_is_reused() {
-        let folders = vec![folder("F1", "Ma banque", None)];
-        let messages = vec![mail("1", "inbox", "x@belfius.be", "Extrait", "2026-12-01")];
-        let plan = analyse(&messages, &folders, &[], TODAY);
-        assert!(plan.new_folders.is_empty());
+        let plan = analyse(&messages, &thierry_folders(), &[], TODAY);
+        assert_eq!(group(&plan, "@fastspring.com").category, Category::Orders);
         assert_eq!(
-            plan.groups[0].destination,
-            Some(Destination::Existing {
-                id: "F1".to_owned(),
-                name: "Ma banque".to_owned()
-            })
+            group(&plan, "@instant-gaming.com").category,
+            Category::Orders
+        );
+        assert_eq!(group(&plan, "@paypal.be").category, Category::Bank);
+        assert_eq!(group(&plan, "@bpost.be").category, Category::Orders);
+        for key in [
+            "@fastspring.com",
+            "@instant-gaming.com",
+            "@paypal.be",
+            "@bpost.be",
+        ] {
+            assert_ne!(dest(&plan, key).as_deref(), Some("02 Assurances"), "{key}");
+        }
+        assert_eq!(dest(&plan, "@paypal.be").as_deref(), Some("Banque"));
+        assert_eq!(
+            dest(&plan, "@bpost.be").as_deref(),
+            Some("06 Achats & Garanties")
         );
     }
 
     #[test]
-    fn people_flags_and_filed_mail_stay() {
-        let mut sent = mail("s", "sentitems", "me@hotmail.com", "Salut", "2026-12-01");
-        sent.to = vec!["Ami@Example.com".to_owned()];
-        let mut flagged = mail("2", "inbox", "x@amazon.fr", "Commande", "2026-12-01");
-        flagged.flagged = true;
+    fn public_services_go_to_administration_not_health() {
+        // Case 2: My eBox and SPF Finances.
         let messages = vec![
-            sent,
-            mail("1", "inbox", "ami@example.com", "Coucou", "2026-12-01"),
-            flagged,
-            mail("3", "F9", "x@amazon.fr", "Commande", "2026-12-01"),
+            mail(
+                "1",
+                "inbox",
+                "noreply@ebox.fgov.be",
+                "Nouveau document",
+                "2026-12-01",
+            ),
+            mail(
+                "2",
+                "inbox",
+                "info@minfin.fgov.be",
+                "Avertissement",
+                "2026-12-01",
+            ),
+            mail(
+                "3",
+                "inbox",
+                "info@solidaris.be",
+                "Remboursement",
+                "2026-12-01",
+            ),
+            mail("4", "inbox", "webmaster@ethias.be", "Contrat", "2026-12-01"),
         ];
-        let plan = analyse(&messages, &[folder("F9", "Perso", None)], &[], TODAY);
-        let friend = plan.groups.iter().find(|g| g.address == "ami@example.com");
-        assert_eq!(friend.map(|g| g.category), Some(Category::People));
-        assert_eq!(plan.move_count, 0);
+        let plan = analyse(&messages, &thierry_folders(), &[], TODAY);
+        assert_eq!(group(&plan, "@fgov.be").category, Category::Admin);
+        assert_eq!(group(&plan, "@fgov.be").total, 2);
+        assert_eq!(dest(&plan, "@fgov.be").as_deref(), Some("Administration"));
+        assert_eq!(
+            dest(&plan, "@solidaris.be").as_deref(),
+            Some("03 Santé & Mutuelle")
+        );
+        assert_eq!(dest(&plan, "@ethias.be").as_deref(), Some("02 Assurances"));
     }
 
     #[test]
-    fn rules_win_and_folder_rules_name_the_folder() {
+    fn bills_get_a_bills_folder_not_newsletters() {
+        // Case 3: utilities are bills, even next to "09 Newsletters & Abonnements".
+        let messages = vec![
+            mail(
+                "1",
+                "inbox",
+                "facture@proximus.be",
+                "Votre facture",
+                "2026-12-01",
+            ),
+            mail(
+                "2",
+                "inbox",
+                "noreply@luminus.be",
+                "Votre facture",
+                "2026-12-01",
+            ),
+            mail("3", "inbox", "info@voo.be", "Votre facture", "2026-12-01"),
+            mail("4", "inbox", "factures@swde.be", "Facture", "2026-12-01"),
+            mail("5", "inbox", "billing@orange.be", "Facture", "2026-12-01"),
+        ];
+        let plan = analyse(&messages, &thierry_folders(), &[], TODAY);
+        for key in [
+            "@proximus.be",
+            "@luminus.be",
+            "info@voo.be",
+            "@swde.be",
+            "@orange.be",
+        ] {
+            assert_eq!(group(&plan, key).category, Category::Bills, "{key}");
+            assert_eq!(dest(&plan, key).as_deref(), Some("Factures"), "{key}");
+        }
+        assert_eq!(plan.new_folders, vec!["Factures".to_owned()]);
+    }
+
+    #[test]
+    fn one_organisation_one_decision() {
+        // Case 4: every MediaMarkt address is one group.
+        let messages = vec![
+            mail(
+                "1",
+                "inbox",
+                "contact.be@news-be.mediamarkt.be",
+                "Promo",
+                "2026-12-01",
+            ),
+            mail(
+                "2",
+                "inbox",
+                "mediamarkt@mediamarkt.be",
+                "Votre commande",
+                "2026-12-01",
+            ),
+            mail(
+                "3",
+                "inbox",
+                "auto-confirm@amazon.com.be",
+                "Commande",
+                "2026-12-01",
+            ),
+        ];
+        let plan = analyse(&messages, &thierry_folders(), &[], TODAY);
+        let mm = group(&plan, "@mediamarkt.be");
+        assert_eq!(mm.total, 2);
+        assert_eq!(mm.addresses.len(), 2);
+        assert_eq!(mm.moves.len(), 2);
+        assert_eq!(group(&plan, "@amazon.com.be").total, 1);
+        assert_eq!(organisation("a.b.example.co.uk"), "example.co.uk");
+        assert_eq!(organisation("be"), "be");
+    }
+
+    #[test]
+    fn own_address_is_never_a_sender() {
+        // Case 5: Thierry's own address.
+        let mut sent = mail(
+            "s",
+            "sentitems",
+            "thierry@hotmail.com",
+            "Salut",
+            "2026-12-01",
+        );
+        sent.to = vec!["ami@gmail.com".to_owned(), "thierry@hotmail.com".to_owned()];
+        let messages = vec![
+            sent,
+            mail("1", "inbox", "thierry@hotmail.com", "Note", "2026-12-01"),
+            mail("2", "inbox", "ami@gmail.com", "Coucou", "2026-12-01"),
+        ];
+        let plan = analyse(&messages, &[], &[], TODAY);
+        assert!(
+            plan.groups
+                .iter()
+                .all(|g| g.address != "thierry@hotmail.com")
+        );
+        assert_eq!(group(&plan, "ami@gmail.com").category, Category::People);
+    }
+
+    #[test]
+    fn mail_that_stays_says_why() {
+        // Case 6: "Ne bouge pas" is explained.
+        let mut flagged = mail("3", "inbox", "x@mediamarkt.be", "Garantie", "2026-12-01");
+        flagged.flagged = true;
+        let messages = vec![
+            mail("1", "F06", "x@mediamarkt.be", "Commande", "2026-12-01"),
+            mail("2", "F03", "x@mediamarkt.be", "Commande", "2026-12-01"),
+            flagged,
+        ];
+        let plan = analyse(&messages, &thierry_folders(), &[], TODAY);
+        let g = group(&plan, "@mediamarkt.be");
+        assert!(g.moves.is_empty());
+        let note = g.stay_note.clone().unwrap_or_default();
+        assert!(note.contains("1 déjà dans le bon dossier"), "{note}");
+        assert!(note.contains("« 03 Santé & Mutuelle »"), "{note}");
+        assert!(note.contains("1 avec drapeau"), "{note}");
+        let unknown = analyse(
+            &[mail("9", "inbox", "bob@acme.example", "Hi", "2026-12-01")],
+            &[],
+            &[],
+            TODAY,
+        );
+        assert!(unknown.groups[0].reason.contains("inconnu"));
+    }
+
+    #[test]
+    fn existing_folders_are_matched_by_meaning() {
+        let f = thierry_folders();
+        let pick = |c: Category| {
+            existing_folder(&f, c.folder_name().unwrap_or(""), Some(c)).map(|x| x.name)
+        };
+        assert_eq!(pick(Category::Insurance).as_deref(), Some("02 Assurances"));
+        assert_eq!(
+            pick(Category::Health).as_deref(),
+            Some("03 Santé & Mutuelle")
+        );
+        assert_eq!(
+            pick(Category::Orders).as_deref(),
+            Some("06 Achats & Garanties")
+        );
+        assert_eq!(
+            pick(Category::Newsletters).as_deref(),
+            Some("09 Newsletters & Abonnements")
+        );
+        assert_eq!(pick(Category::Bank), None);
+        assert_eq!(pick(Category::Bills), None);
+        assert_eq!(pick(Category::Admin), None);
+    }
+
+    #[test]
+    fn rules_win_and_cover_the_whole_organisation() {
         let messages = vec![
             mail("1", "inbox", "promo@shop.be", "Soldes", "2026-12-01"),
             mail("2", "inbox", "boss@work.be", "Planning", "2026-12-01"),
+            mail("3", "inbox", "news@spam.be", "Offre", "2026-12-01"),
+            mail("4", "inbox", "x@ins.be", "Contrat", "2026-12-01"),
         ];
+        let rule = |sender: &str, target| Rule {
+            sender: sender.to_owned(),
+            target,
+        };
         let rules = vec![
-            Rule {
-                sender: "@shop.be".to_owned(),
-                target: Target::Keep,
-            },
-            Rule {
-                sender: "boss@work.be".to_owned(),
-                target: Target::Folder("Travail".to_owned()),
-            },
+            rule("@shop.be", Target::Keep),
+            rule("boss@work.be", Target::Folder("Travail".to_owned())),
+            rule("@spam.be", Target::Trash),
+            rule("@ins.be", Target::Folder("02 Assurances".to_owned())),
         ];
-        let plan = analyse(&messages, &[], &rules, TODAY);
-        assert_eq!(plan.new_folders, vec!["Travail".to_owned()]);
-        assert_eq!(plan.move_count, 1);
+        let plan = analyse(&messages, &thierry_folders(), &rules, TODAY);
         assert!(plan.groups.iter().all(|g| g.from_rule));
+        assert!(group(&plan, "@shop.be").moves.is_empty());
+        assert_eq!(dest(&plan, "@work.be").as_deref(), Some("Travail"));
+        assert_eq!(plan.new_folders, vec!["Travail".to_owned()]);
+        let spam = group(&plan, "@spam.be");
+        assert!(spam.moves.is_empty());
+        assert_eq!(spam.cleanup.len(), 1);
+        assert_eq!(
+            group(&plan, "@ins.be").destination,
+            Some(Destination::Existing {
+                id: "F02".to_owned(),
+                name: "02 Assurances".to_owned()
+            })
+        );
     }
 
     #[test]
@@ -909,12 +1610,8 @@ mod tests {
         old.other = true;
         let plan = analyse(&[old], &[], &[], TODAY);
         assert_eq!(plan.groups[0].category, Category::Newsletters);
-        assert_eq!(plan.optional_cleanup.len(), 1);
-        // The plan itself only files it: nothing goes to the bin unasked.
-        assert_eq!(
-            plan.groups[0].destination.as_ref().map(Destination::name),
-            Some("Newsletters & promos")
-        );
+        assert_eq!(plan.cleanup_count, 1);
+        assert_eq!(plan.groups[0].cleanup.len(), 1);
     }
 
     #[test]
@@ -926,5 +1623,113 @@ mod tests {
         assert!(rule.matches("a@shop.be"));
         assert!(rule.matches("a@mail.shop.be"));
         assert!(!rule.matches("a@notshop.be"));
+    }
+
+    #[test]
+    fn people_on_isp_domains_are_not_bills() {
+        let mut sent = mail("s", "sentitems", "me@hotmail.com", "Salut", "2026-12-01");
+        sent.to = vec!["jean@telenet.be".to_owned()];
+        let messages = vec![
+            sent,
+            mail("1", "inbox", "jean@telenet.be", "Coucou", "2026-12-01"),
+            mail("2", "inbox", "marie@voo.be", "Souper", "2026-12-01"),
+        ];
+        let plan = analyse(&messages, &[], &[], TODAY);
+        assert_eq!(group(&plan, "jean@telenet.be").category, Category::People);
+        assert_ne!(group(&plan, "marie@voo.be").category, Category::Bills);
+    }
+
+    fn child(id: &str, name: &str, parent: &str) -> MailFolder {
+        MailFolder {
+            parent_id: Some(parent.to_owned()),
+            ..folder(id, name, None)
+        }
+    }
+
+    #[test]
+    fn learns_where_thierry_already_files_a_sender() {
+        let mut folders = thierry_folders();
+        folders.push(child("F02E", "Ethias", "F02"));
+        folders.push(folder("F00", "00 À vérifier – classement manuel", None));
+        folders.push(folder("F99", "99 Archives", None));
+        folders.push(folder("INBOX", "Boîte de réception", Some("inbox")));
+        let messages = vec![
+            // Ethias: two already filed in the sub-folder, one in the inbox,
+            // one waiting in "00 À vérifier".
+            mail("1", "F02E", "contrat@ethias.be", "Contrat", "2026-01-01"),
+            mail("2", "F02E", "info@ethias.be", "Avenant", "2026-02-01"),
+            mail("3", "INBOX", "info@ethias.be", "Échéance", "2026-12-01"),
+            mail("4", "F00", "info@ethias.be", "Rappel", "2026-12-02"),
+            // Catch-all folders teach nothing.
+            mail("5", "F99", "news@shop.be", "Promo", "2026-01-01"),
+            mail("6", "F99", "news@shop.be", "Promo", "2026-01-02"),
+            mail("7", "INBOX", "news@shop.be", "Promo", "2026-12-01"),
+        ];
+        let plan = analyse(&messages, &folders, &[], TODAY);
+        let ethias = group(&plan, "@ethias.be");
+        assert_eq!(
+            ethias.destination,
+            Some(Destination::Existing {
+                id: "F02E".to_owned(),
+                name: "02 Assurances / Ethias".to_owned(),
+            })
+        );
+        assert!(
+            ethias.reason.contains("02 Assurances / Ethias"),
+            "{}",
+            ethias.reason
+        );
+        let moved: Vec<&str> = ethias.moves.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(moved, vec!["3", "4"]);
+        assert_eq!(
+            ethias.stay_note.as_deref(),
+            Some("2 déjà dans le bon dossier")
+        );
+        let shop = group(&plan, "@shop.be");
+        assert_ne!(
+            shop.destination.as_ref().map(Destination::name),
+            Some("99 Archives")
+        );
+    }
+
+    #[test]
+    fn a_rule_can_name_a_sub_folder_by_its_path() {
+        let mut folders = thierry_folders();
+        folders.push(child("F02E", "Ethias", "F02"));
+        folders.push(folder("INBOX", "Boîte de réception", Some("inbox")));
+        let messages = vec![mail("1", "INBOX", "a@b-corp.be", "x", "2026-12-01")];
+        let rules = vec![Rule {
+            sender: "@b-corp.be".to_owned(),
+            target: Target::Folder("02 Assurances / Ethias".to_owned()),
+        }];
+        let plan = analyse(&messages, &folders, &rules, TODAY);
+        assert_eq!(
+            group(&plan, "@b-corp.be").destination,
+            Some(Destination::Existing {
+                id: "F02E".to_owned(),
+                name: "02 Assurances / Ethias".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn quarantine_is_never_offered_again() {
+        let mut folders = thierry_folders();
+        folders.push(folder("Q", "TriMail – Quarantaine", None));
+        let rules = vec![Rule {
+            sender: "@spam.be".to_owned(),
+            target: Target::Trash,
+        }];
+        let messages = vec![
+            mail("1", "Q", "x@spam.be", "a", "2026-12-01"),
+            mail("2", "inbox", "x@spam.be", "b", "2026-12-01"),
+        ];
+        let plan = analyse(&messages, &folders, &rules, TODAY);
+        let ids: Vec<&str> = group(&plan, "@spam.be")
+            .cleanup
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["2"]);
     }
 }

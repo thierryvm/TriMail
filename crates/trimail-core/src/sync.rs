@@ -486,7 +486,35 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
     /// [`PageSource::fetch`] without the origin check, so tests can point
     /// it at a local server. Renews the token once on a 401.
     async fn fetch_unchecked(&mut self, url: &str) -> Result<Value, FetchError> {
-        match self.fetch_once(url).await {
+        let bytes = self.bytes_unchecked(url, Body::Json).await?;
+        serde_json::from_slice(&bytes).map_err(|_| FetchError::Parse)
+    }
+
+    /// Fetches `url` as raw bytes, at most `limit` of them: the MIME
+    /// content of a message (`.../$value`) for the backup. Same origin
+    /// check, retries and token renewal as [`PageSource::fetch`].
+    ///
+    /// # Errors
+    ///
+    /// The same as [`PageSource::fetch`]; [`FetchError::TooLarge`] past
+    /// `limit`.
+    pub async fn fetch_bytes(&mut self, url: &str, limit: usize) -> Result<Vec<u8>, FetchError> {
+        if !url.starts_with(GRAPH_ORIGIN) {
+            return Err(FetchError::ForeignUrl);
+        }
+        self.bytes_unchecked(url, Body::Raw(limit)).await
+    }
+
+    /// Gives back the per-run budgets. A backup calls it before each
+    /// message, so a long run is bounded per message (by the
+    /// [`RetryPolicy`]) instead of being cut off after a few hiccups.
+    pub fn new_round(&mut self) {
+        self.retries_left.set(RETRY_BUDGET);
+        self.refreshes_left = MAX_TOKEN_REFRESHES;
+    }
+
+    async fn bytes_unchecked(&mut self, url: &str, body: Body) -> Result<Vec<u8>, FetchError> {
+        match self.fetch_once(url, body).await {
             Err(FetchError::Http { status: 401, .. }) if self.refreshes_left > 0 => {
                 self.refreshes_left = self.refreshes_left.saturating_sub(1);
                 let token = self
@@ -495,7 +523,7 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
                     .await
                     .ok_or(FetchError::TokenRefresh)?;
                 self.access_token = token;
-                self.fetch_once(url).await
+                self.fetch_once(url, body).await
             }
             other => other,
         }
@@ -503,7 +531,7 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
 
     /// One request, retried on throttling and network errors while both
     /// the policy and the run budget allow.
-    async fn fetch_once(&self, url: &str) -> Result<Value, FetchError> {
+    async fn fetch_once(&self, url: &str, body: Body) -> Result<Vec<u8>, FetchError> {
         // A retry is taken from the budget when the failure happens, before
         // any wait, so a spent budget ends the fetch without sleeping first.
         throttle::run_with_retry(
@@ -511,7 +539,7 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
             &self.sleeper,
             throttle::clock_jitter,
             || async move {
-                match self.attempt(url).await {
+                match self.attempt(url, body).await {
                     Err(Failure::Throttled { .. }) if !self.take_retry() => {
                         Err(Failure::Fatal(FetchError::RetryBudget))
                     }
@@ -536,14 +564,18 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
         true
     }
 
-    async fn attempt(&self, url: &str) -> Result<Value, Failure<FetchError>> {
+    async fn attempt(&self, url: &str, body: Body) -> Result<Vec<u8>, Failure<FetchError>> {
         // A request that did not complete (connection reset, timeout) is
-        // retried like a throttled one: the delta link is safe to replay.
+        // retried like a throttled one: the request is safe to replay.
+        let (accept, limit) = match body {
+            Body::Json => ("application/json", MAX_PAGE_BODY),
+            Body::Raw(limit) => ("*/*", limit),
+        };
         let resp = self
             .http
             .get(url)
             .bearer_auth(self.access_token.reveal())
-            .header(reqwest::header::ACCEPT, "application/json")
+            .header(reqwest::header::ACCEPT, accept)
             .header(
                 "Prefer",
                 format!(
@@ -561,10 +593,19 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
             .and_then(|value| value.to_str().ok())
             .and_then(throttle::parse_retry_after);
         let ok = resp.status().is_success();
-        let limit = if ok { MAX_PAGE_BODY } else { MAX_ERROR_BODY };
-        let body = read_capped(resp, limit).await;
-        classify(status, retry_after, body)
+        let limit = if ok { limit } else { MAX_ERROR_BODY };
+        let bytes = read_capped(resp, limit).await;
+        classify(status, retry_after, bytes)
     }
+}
+
+/// What an answer is expected to hold.
+#[derive(Debug, Clone, Copy)]
+enum Body {
+    /// A JSON page, capped at [`MAX_PAGE_BODY`].
+    Json,
+    /// Raw bytes, capped at this many.
+    Raw(usize),
 }
 
 impl<S: Sleeper, T: TokenSource> PageSource for GraphSource<S, T> {
@@ -601,7 +642,7 @@ fn classify(
     status: u16,
     retry_after: Option<std::time::Duration>,
     body: Result<Vec<u8>, FetchError>,
-) -> Result<Value, Failure<FetchError>> {
+) -> Result<Vec<u8>, Failure<FetchError>> {
     if throttle::is_retryable(status) {
         return Err(Failure::Throttled { retry_after });
     }
@@ -609,11 +650,10 @@ fn classify(
         let code = body.ok().and_then(|bytes| error_code(&bytes));
         return Err(Failure::Fatal(FetchError::Http { status, code }));
     }
-    let bytes = body.map_err(|err| match err {
+    body.map_err(|err| match err {
         FetchError::Network => Failure::Throttled { retry_after: None },
         other => Failure::Fatal(other),
-    })?;
-    serde_json::from_slice(&bytes).map_err(|_| Failure::Fatal(FetchError::Parse))
+    })
 }
 
 /// `error.code` of a Graph error body, kept only when it looks like a code.
@@ -885,9 +925,10 @@ mod tests {
             Err(Failure::Fatal(FetchError::Http { status: 400, code: Some(code) }))
                 if code == "syncStateNotFound"
         ));
+        // The body is handed back as is; JSON is parsed by the caller.
         assert!(matches!(
-            classify(200, None, Ok(b"not json".to_vec())),
-            Err(Failure::Fatal(FetchError::Parse))
+            classify(200, None, Ok(b"raw mime".to_vec())),
+            Ok(bytes) if bytes == b"raw mime"
         ));
         assert!(matches!(
             classify(200, None, Err(FetchError::TooLarge)),
@@ -900,7 +941,7 @@ mod tests {
         ));
         assert!(matches!(
             classify(200, None, Ok(br#"{"value":[]}"#.to_vec())),
-            Ok(value) if value["value"].is_array()
+            Ok(bytes) if bytes.starts_with(b"{")
         ));
     }
 

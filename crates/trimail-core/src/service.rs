@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::accounts::{self, Account, AccountList, AccountsError};
 use crate::analysis::{self, Destination, Plan, Rule};
 use crate::auth::{self, AuthError};
+use crate::backup::{self, BackupProgress, BackupReport};
 use crate::cache::{CacheError, MailCache};
 use crate::folders::{self, FolderError, MailFolder};
-use crate::graph_actions::GraphActions;
+use crate::graph_actions::{GraphActions, MessageText};
 use crate::queue::{self, Action, Stop, Undone};
 use crate::secret::Secret;
 use crate::sqlite_cache::{self, SqliteCache};
@@ -28,6 +29,12 @@ pub const PROVIDER_GRAPH: &str = "graph";
 
 const RULES_FILE: &str = "rules.json";
 const HISTORY_FILE: &str = "history.json";
+const SETTINGS_FILE: &str = "settings.json";
+const BACKUPS_FILE: &str = "backups.json";
+
+/// Folder where "À jeter" puts mail. Only Thierry empties it: Outlook.com
+/// may empty Deleted Items on its own, this one it leaves alone.
+pub const QUARANTINE: &str = "TriMail – Quarantaine";
 const MAX_FILE_LEN: u64 = 4 * 1024 * 1024;
 
 /// Folders never read by the analysis: drafts and the bin say nothing
@@ -77,6 +84,14 @@ pub enum ServiceError {
     /// A folder could not be created.
     #[error("impossible de créer le dossier « {0} »")]
     FolderCreate(String),
+    /// No backup folder chosen, or no backup made yet.
+    #[error(
+        "fais d'abord une sauvegarde de ta boîte (Sauvegarde, dans la barre de gauche) : TriMail ne touche à rien sans elle"
+    )]
+    NoBackup,
+    /// Backup failure.
+    #[error(transparent)]
+    Backup(#[from] backup::BackupError),
     /// Rules or history file failure.
     #[error("fichier de réglages illisible ({0})")]
     Settings(String),
@@ -99,13 +114,15 @@ pub struct Progress {
     pub total: usize,
 }
 
-/// Groups of the plan Thierry kept, and the optional clean-up he ticked.
+/// What Thierry ticked in the plan. The two steps are applied apart.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Selection {
-    /// Sender addresses whose moves are applied.
+    /// "À ranger": senders whose mail is filed in its folder.
+    #[serde(default)]
     pub senders: Vec<String>,
-    /// Also move the old promotions to Deleted Items.
-    pub cleanup: bool,
+    /// "À jeter": senders whose mail goes to the quarantine folder.
+    #[serde(default)]
+    pub trash: Vec<String>,
 }
 
 /// One applied plan, kept so it can be undone.
@@ -113,6 +130,9 @@ pub struct Selection {
 pub struct Batch {
     /// When it was applied (Unix seconds).
     pub at: u64,
+    /// `ranger` or `jeter`.
+    #[serde(default)]
+    pub kind: String,
     /// Messages moved.
     pub moved: usize,
     /// Queue sequence numbers, in order.
@@ -130,6 +150,36 @@ pub struct Applied {
     pub created: Vec<String>,
     /// Actions still waiting (Outlook unavailable): they go next time.
     pub waiting: usize,
+    /// Messages left alone because they are not in the backup yet.
+    #[serde(default)]
+    pub not_saved: usize,
+}
+
+/// Thierry's settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Settings {
+    /// Folder that holds the backups, chosen by Thierry.
+    #[serde(default)]
+    pub backup_dir: Option<PathBuf>,
+}
+
+/// The last backup of one account.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupInfo {
+    /// Account id.
+    pub account: String,
+    /// When it ended (Unix seconds).
+    pub at: u64,
+    /// Where it is.
+    pub root: PathBuf,
+    /// What it did.
+    pub saved: usize,
+    /// Messages that could not be saved.
+    pub failed: usize,
+    /// Folders not listed in full.
+    pub incomplete_folders: usize,
+    /// Messages in the backup.
+    pub in_backup: usize,
 }
 
 /// Entry point of every operation.
@@ -304,6 +354,140 @@ impl Service {
         Ok(analysis::analyse(&messages, tree, &self.rules()?, today))
     }
 
+    /// The folder tree only, with Outlook's counts: quick, for the
+    /// "État de ma boîte" screen.
+    ///
+    /// # Errors
+    ///
+    /// When Graph cannot be read.
+    pub async fn folder_tree(&self, account_id: &str) -> Result<Vec<MailFolder>, ServiceError> {
+        let account = self.account(account_id)?;
+        let token = self.access_token(&account).await?;
+        let mut source = GraphSource::new(
+            auth::http_client()?,
+            token,
+            RetryPolicy::default(),
+            TokioSleeper,
+            Renewer {
+                client_id: &self.client_id,
+                store: &self.store,
+                account: &account,
+            },
+        );
+        Ok(folders::list_all(&mut source).await?)
+    }
+
+    /// Folder where the backups of `account_id` go, when one is chosen.
+    ///
+    /// # Errors
+    ///
+    /// When the settings cannot be read.
+    pub fn backup_location(&self, account_id: &str) -> Result<Option<PathBuf>, ServiceError> {
+        let account = self.account(account_id)?;
+        match self.backup_root(&account) {
+            Ok(root) => Ok(Some(root)),
+            Err(ServiceError::NoBackup) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Thierry's settings.
+    ///
+    /// # Errors
+    ///
+    /// When the settings file is unreadable.
+    pub fn settings(&self) -> Result<Settings, ServiceError> {
+        read_json(&self.settings_path(SETTINGS_FILE)?)
+    }
+
+    /// Sets the backup folder after checking that TriMail can write there.
+    ///
+    /// # Errors
+    ///
+    /// When the folder is not an absolute, existing, writable directory.
+    pub fn set_backup_dir(&self, dir: &std::path::Path) -> Result<Settings, ServiceError> {
+        if !dir.is_absolute() || !dir.is_dir() {
+            return Err(ServiceError::Settings("ce dossier n'existe pas".to_owned()));
+        }
+        let probe = dir.join(".trimail-test");
+        std::fs::write(&probe, b"ok").map_err(|_| {
+            ServiceError::Settings("TriMail ne peut pas écrire dans ce dossier".to_owned())
+        })?;
+        let _ = std::fs::remove_file(&probe);
+        let mut settings = self.settings()?;
+        settings.backup_dir = Some(dir.to_path_buf());
+        write_json(&self.settings_path(SETTINGS_FILE)?, &settings)?;
+        Ok(settings)
+    }
+
+    /// Backup folder of one account, inside the chosen folder.
+    fn backup_root(&self, account: &Account) -> Result<PathBuf, ServiceError> {
+        let dir = self.settings()?.backup_dir.ok_or(ServiceError::NoBackup)?;
+        let name = backup::safe_name(&account.label, "Compte");
+        Ok(dir.join("TriMail - Sauvegardes").join(name))
+    }
+
+    /// The last backup of `account_id`, if any.
+    ///
+    /// # Errors
+    ///
+    /// When the backups file is unreadable.
+    pub fn backup_info(&self, account_id: &str) -> Result<Option<BackupInfo>, ServiceError> {
+        let all: Vec<BackupInfo> = read_json(&self.settings_path(BACKUPS_FILE)?)?;
+        Ok(all.into_iter().find(|b| b.account == account_id))
+    }
+
+    /// Saves every message of the mailbox as an `.eml` file in the backup
+    /// folder. Changes nothing in the mailbox. A second run only adds what
+    /// is new.
+    ///
+    /// # Errors
+    ///
+    /// When no backup folder is chosen, Graph cannot list the folders, or
+    /// the backup folder cannot be written.
+    pub async fn backup(
+        &self,
+        account_id: &str,
+        mut progress: impl FnMut(BackupProgress),
+    ) -> Result<BackupInfo, ServiceError> {
+        let account = self.account(account_id)?;
+        let root = self.backup_root(&account)?;
+        let token = self.access_token(&account).await?;
+        let mut source = GraphSource::new(
+            auth::http_client()?,
+            token,
+            RetryPolicy::default(),
+            TokioSleeper,
+            Renewer {
+                client_id: &self.client_id,
+                store: &self.store,
+                account: &account,
+            },
+        );
+        progress(BackupProgress {
+            folder: "Lecture des dossiers".to_owned(),
+            done: 0,
+            total: 0,
+        });
+        let tree = folders::list_all(&mut source).await?;
+        let report: BackupReport = backup::run(&mut source, &tree, &root, progress).await?;
+        let info = BackupInfo {
+            account: account.id.clone(),
+            at: unix_now(),
+            root,
+            saved: report.saved,
+            failed: report.failed,
+            incomplete_folders: report.incomplete_folders,
+            in_backup: report.in_backup,
+        };
+        let path = self.settings_path(BACKUPS_FILE)?;
+        let mut all: Vec<BackupInfo> = read_json(&path)?;
+        all.retain(|b| b.account != account.id);
+        all.push(info.clone());
+        write_json(&path, &all)?;
+        Ok(info)
+    }
+
     /// Thierry's rules, oldest first.
     ///
     /// # Errors
@@ -370,6 +554,23 @@ impl Service {
         mut progress: impl FnMut(Progress),
     ) -> Result<Applied, ServiceError> {
         let account = self.account(account_id)?;
+        // Nothing moves without a backup, and only what the backup holds.
+        let root = self.backup_root(&account)?;
+        if self.backup_info(account_id)?.is_none() {
+            return Err(ServiceError::NoBackup);
+        }
+        let saved = backup::saved_ids(&root)?;
+        if saved.is_empty() {
+            return Err(ServiceError::NoBackup);
+        }
+        let mut not_saved = 0;
+        let mut in_backup = |id: &str| {
+            let ok = saved.contains(id);
+            if !ok {
+                not_saved += 1;
+            }
+            ok
+        };
         let mut cache = Self::cache(&account)?;
         let token = self.access_token(&account).await?;
         let sender = GraphActions::new(auth::http_client()?, token);
@@ -414,7 +615,7 @@ impl Service {
             let Some((_, to)) = ids.iter().find(|(name, _)| name == dest.name()) else {
                 continue;
             };
-            for planned in &group.moves {
+            for planned in group.moves.iter().filter(|p| in_backup(&p.id)) {
                 seqs.push(queue::enqueue(
                     &mut cache,
                     Action::Move {
@@ -425,16 +626,32 @@ impl Service {
                 )?);
             }
         }
-        if selection.cleanup {
-            for planned in &plan.optional_cleanup {
-                seqs.push(queue::enqueue(
-                    &mut cache,
-                    Action::Move {
-                        id: planned.id.clone(),
-                        from: planned.from_folder.clone(),
-                        to: "deleteditems".to_owned(),
-                    },
-                )?);
+        let trashed: Vec<&analysis::SenderGroup> = plan
+            .groups
+            .iter()
+            .filter(|g| !g.cleanup.is_empty() && selection.trash.contains(&g.address))
+            .collect();
+        if !trashed.is_empty() {
+            progress(Progress {
+                step: format!("Préparation du dossier « {QUARANTINE} »"),
+                done: 0,
+                total: 0,
+            });
+            let quarantine = self.create_or_find(&sender, QUARANTINE, tree).await?;
+            if !tree.iter().any(|f| f.id == quarantine) {
+                created.push(QUARANTINE.to_owned());
+            }
+            for group in trashed {
+                for planned in group.cleanup.iter().filter(|p| in_backup(&p.id)) {
+                    seqs.push(queue::enqueue(
+                        &mut cache,
+                        Action::Move {
+                            id: planned.id.clone(),
+                            from: planned.from_folder.clone(),
+                            to: quarantine.clone(),
+                        },
+                    )?);
+                }
             }
         }
 
@@ -446,6 +663,7 @@ impl Service {
         let mut history = self.history()?;
         history.push(Batch {
             at: unix_now(),
+            kind: if kept.is_empty() { "jeter" } else { "ranger" }.to_owned(),
             moved: report.0,
             seqs,
         });
@@ -455,6 +673,7 @@ impl Service {
             skipped: report.1,
             created,
             waiting: report.2,
+            not_saved,
         })
     }
 
@@ -538,7 +757,127 @@ impl Service {
             skipped: dropped,
             created: Vec::new(),
             waiting,
+            not_saved: 0,
         })
+    }
+
+    /// The cached mail of one sender, newest first, with what the plan
+    /// does to each message.
+    ///
+    /// # Errors
+    ///
+    /// When the cache cannot be read.
+    pub fn messages_of(
+        &self,
+        account_id: &str,
+        sender: &str,
+        plan: Option<&Plan>,
+        tree: &[MailFolder],
+    ) -> Result<Vec<MessageRow>, ServiceError> {
+        let account = self.account(account_id)?;
+        let cache = Self::cache(&account)?;
+        let sender = sender.trim().to_lowercase();
+        let group = plan.and_then(|p| p.groups.iter().find(|g| g.address == sender));
+        let mut rows: Vec<MessageRow> = cache
+            .all_messages()?
+            .into_iter()
+            .filter(|m| {
+                m.from.as_deref().is_some_and(|f| {
+                    let f = f.to_lowercase();
+                    f == sender || analysis::group_key(&f) == sender
+                })
+            })
+            .map(|m| {
+                let planned = group.and_then(|g| plan_for(g, &m.id));
+                MessageRow {
+                    folder: folder_name(&m.folder_id, tree),
+                    subject: m.subject.unwrap_or_default(),
+                    received: m.received.unwrap_or_default(),
+                    is_read: m.is_read,
+                    flagged: m.flagged,
+                    planned,
+                    id: m.id,
+                }
+            })
+            .collect();
+        rows.sort_by(|a, b| b.received.cmp(&a.received));
+        rows.truncate(MAX_ROWS);
+        Ok(rows)
+    }
+
+    /// Opens one message as plain text, straight from Outlook.
+    ///
+    /// # Errors
+    ///
+    /// When Outlook cannot be reached or the message is gone.
+    pub async fn open_message(
+        &self,
+        account_id: &str,
+        message_id: &str,
+    ) -> Result<MessageText, ServiceError> {
+        let account = self.account(account_id)?;
+        let token = self.access_token(&account).await?;
+        let reader = GraphActions::new(auth::http_client()?, token);
+        let policy = RetryPolicy::default();
+        throttle::run_with_retry(&policy, &TokioSleeper, throttle::clock_jitter, || {
+            reader.read_text(message_id)
+        })
+        .await
+        .map_err(|_| ServiceError::Unavailable)
+    }
+
+    /// Writes the whole analysis, one line per message, to a CSV file
+    /// that Excel opens, in Thierry's Documents folder. Returns its path.
+    ///
+    /// # Errors
+    ///
+    /// When the cache cannot be read or the file cannot be written.
+    pub fn export_report(
+        &self,
+        account_id: &str,
+        plan: &Plan,
+        tree: &[MailFolder],
+        today: &str,
+    ) -> Result<PathBuf, ServiceError> {
+        let account = self.account(account_id)?;
+        let cache = Self::cache(&account)?;
+        let groups: std::collections::HashMap<&str, &analysis::SenderGroup> = plan
+            .groups
+            .iter()
+            .map(|g| (g.address.as_str(), g))
+            .collect();
+        let mut out = String::from("\u{feff}");
+        out.push_str(
+            "Expéditeur;Nom;Objet;Reçu le;Dossier actuel;Catégorie;Proposition;Raison\r\n",
+        );
+        let mut messages = cache.all_messages()?;
+        messages.sort_by(|a, b| a.from.cmp(&b.from).then(b.received.cmp(&a.received)));
+        for m in messages {
+            let address = m.from.as_deref().unwrap_or_default().to_lowercase();
+            let group = groups.get(address.as_str());
+            let fields = [
+                address.clone(),
+                m.from_name.clone().unwrap_or_default(),
+                m.subject.clone().unwrap_or_default(),
+                m.received.clone().unwrap_or_default(),
+                folder_name(&m.folder_id, tree),
+                group
+                    .map(|g| g.category.label().to_owned())
+                    .unwrap_or_default(),
+                group
+                    .and_then(|g| plan_for(g, &m.id))
+                    .unwrap_or_else(|| "Ne bouge pas".to_owned()),
+                group.map(|g| g.reason.clone()).unwrap_or_default(),
+            ];
+            let line: Vec<String> = fields.iter().map(|f| csv_field(f)).collect();
+            out.push_str(&line.join(";"));
+            out.push_str("\r\n");
+        }
+        let dir = documents_dir().ok_or(ServiceError::CachePath)?;
+        std::fs::create_dir_all(&dir).map_err(|e| ServiceError::Settings(e.kind().to_string()))?;
+        let path = dir.join(format!("TriMail-rapport-{today}.csv"));
+        std::fs::write(&path, out).map_err(|e| ServiceError::Settings(e.kind().to_string()))?;
+        Ok(path)
     }
 
     async fn create_or_find(
@@ -563,6 +902,77 @@ impl Service {
             Err(_) => Err(ServiceError::FolderCreate(name.to_owned())),
         }
     }
+}
+
+/// Most rows returned by [`Service::messages_of`].
+const MAX_ROWS: usize = 1000;
+
+/// One message in the sender view.
+#[derive(Debug, Clone, Serialize)]
+pub struct MessageRow {
+    /// Message id, to open it.
+    pub id: String,
+    /// Subject line.
+    pub subject: String,
+    /// `receivedDateTime`.
+    pub received: String,
+    /// Folder it is in now.
+    pub folder: String,
+    /// Read state.
+    pub is_read: bool,
+    /// Flagged.
+    pub flagged: bool,
+    /// What the plan does to it, in French; `None` when it stays.
+    pub planned: Option<String>,
+}
+
+/// What the plan does to one message of `group`.
+fn plan_for(group: &analysis::SenderGroup, id: &str) -> Option<String> {
+    if group.cleanup.iter().any(|p| p.id == id) {
+        return Some(format!("À jeter (vers « {QUARANTINE} »)"));
+    }
+    if group.moves.iter().any(|p| p.id == id) {
+        return group
+            .destination
+            .as_ref()
+            .map(|d| format!("Ranger dans « {} »", d.name()));
+    }
+    None
+}
+
+/// French name of a folder, from a well-known name or a Graph id.
+fn folder_name(folder_id: &str, tree: &[MailFolder]) -> String {
+    if let Some((_, name)) = sync::FOLDERS.iter().find(|(id, _)| *id == folder_id) {
+        return (*name).to_owned();
+    }
+    tree.iter()
+        .find(|f| f.id == folder_id)
+        .map_or_else(|| "Autre dossier".to_owned(), |f| f.name.clone())
+}
+
+/// One CSV field, quoted when needed. A leading `=`, `+`, `-` or `@` is
+/// neutralised so Excel never runs a subject line as a formula.
+fn csv_field(value: &str) -> String {
+    let clean: String = value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let clean = if clean.starts_with(['=', '+', '-', '@']) {
+        format!("'{clean}")
+    } else {
+        clean
+    };
+    if clean.contains([';', '"']) {
+        format!("\"{}\"", clean.replace('"', "\"\""))
+    } else {
+        clean
+    }
+}
+
+/// The user's Documents folder.
+fn documents_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(PathBuf::from(home).join("Documents"))
 }
 
 /// Lets [`queue::drain`] send at most `left` actions, then reports the
@@ -669,6 +1079,15 @@ mod tests {
         assert_eq!(back, rules);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
+    }
+
+    #[test]
+    fn csv_fields_are_safe_for_excel() {
+        assert_eq!(csv_field("Hello"), "Hello");
+        assert_eq!(csv_field("a;b"), "\"a;b\"");
+        assert_eq!(csv_field("say \"hi\";"), "\"say \"\"hi\"\";\"");
+        assert_eq!(csv_field("=HYPERLINK(1)"), "'=HYPERLINK(1)");
+        assert_eq!(csv_field("line\nbreak"), "line break");
     }
 
     #[test]
