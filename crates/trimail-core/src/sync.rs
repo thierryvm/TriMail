@@ -42,7 +42,8 @@ pub const FOLDERS: [(&str, &str); 6] = [
 ];
 
 /// Fields asked from Graph: exactly what [`crate::cache::MessageMeta`] keeps.
-pub const DELTA_SELECT: &str = "from,subject,receivedDateTime,isRead,flag";
+pub const DELTA_SELECT: &str =
+    "from,toRecipients,subject,receivedDateTime,isRead,flag,inferenceClassification";
 
 /// Page size requested through `Prefer: odata.maxpagesize`.
 pub const PAGE_SIZE: u32 = 50;
@@ -85,6 +86,21 @@ pub fn initial_url(folder: &str) -> Option<String> {
         format!("{GRAPH_ORIGIN}v1.0/me/mailFolders/{folder}/messages/delta?$select={DELTA_SELECT}")
     })
 }
+
+/// First delta query of a folder known by its Graph id (a folder Thierry
+/// created), or `None` when `id` does not look like a Graph folder id.
+///
+/// Graph ids are long base64; the length floor keeps short words such as a
+/// mistyped well-known name from being taken for an id.
+#[must_use]
+pub fn folder_id_url(id: &str) -> Option<String> {
+    (id.len() >= MIN_FOLDER_ID && !id.contains('%') && is_folder_id(id)).then(|| {
+        format!("{GRAPH_ORIGIN}v1.0/me/mailFolders/{id}/messages/delta?$select={DELTA_SELECT}")
+    })
+}
+
+/// Shortest string taken as a Graph folder id.
+const MIN_FOLDER_ID: usize = 32;
 
 /// Whether `link` is a Graph delta query of one mail folder's messages.
 ///
@@ -329,7 +345,9 @@ where
     C: MailCache + ?Sized,
     S: PageSource,
 {
-    let fresh = initial_url(folder).ok_or(SyncError::UnknownFolder)?;
+    let fresh = initial_url(folder)
+        .or_else(|| folder_id_url(folder))
+        .ok_or(SyncError::UnknownFolder)?;
     let mut stats = SyncStats::default();
     let mut followed: HashSet<u64> = HashSet::new();
     // A saved link is re-checked: the cache file is not trusted to decide
@@ -672,11 +690,20 @@ mod tests {
         assert_eq!(
             initial_url("inbox").as_deref(),
             Some(
-                "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$select=from,subject,receivedDateTime,isRead,flag"
+                "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$select=from,toRecipients,subject,receivedDateTime,isRead,flag,inferenceClassification"
             )
         );
         for bad in ["", "Inbox", "inbox/../../users", "inbox?x=1", "AAMkAD"] {
             assert_eq!(initial_url(bad), None, "{bad}");
+        }
+        let id = "AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgAuAAAD";
+        assert!(folder_id_url(id).is_some_and(|url| is_delta_link(&url)));
+        for bad in [
+            "AAMkAD",
+            "AQMkADAwATM0MDAAMS1iNTcwLWI2NTEt/../users",
+            "inbox",
+        ] {
+            assert_eq!(folder_id_url(bad), None, "{bad}");
         }
     }
 

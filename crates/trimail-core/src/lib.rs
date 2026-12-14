@@ -11,14 +11,17 @@
 use std::fmt;
 
 pub mod accounts;
+pub mod analysis;
 pub mod auth;
 pub mod cache;
 pub mod delta;
+pub mod folders;
 pub mod graph_actions;
 pub mod jwt;
 pub mod loopback;
 pub mod queue;
 pub mod secret;
+pub mod service;
 pub mod sqlite_cache;
 pub mod store;
 pub mod sync;

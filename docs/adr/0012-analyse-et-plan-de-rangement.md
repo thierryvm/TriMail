@@ -1,0 +1,60 @@
+# ADR 0012 — Analyse de la boîte et plan de rangement proposé
+
+- **Date** : 14 décembre 2026
+- **Statut** : acceptée (demande de Thierry du 14 décembre 2026)
+
+## Contexte
+
+Thierry ne veut ni ligne de commande ni « mille questions ». Il veut une appli
+qui lit toute sa boîte, propose elle-même un rangement complet comme le ferait
+un expert, puis apprend de ses corrections. Rien d'important ne doit se perdre.
+
+## Options étudiées
+
+1. **Règles écrites à la main par Thierry** avant tout tri : précis, mais c'est
+   exactement le questionnaire qu'il refuse.
+2. **Modèle d'IA** qui classe chaque mail : puissant, mais envoie le contenu des
+   mails à un service externe, coûte, et sort du périmètre P1 (l'IA est en P6).
+3. **Analyse locale par expéditeur, avec heuristiques et règles apprises** :
+   tout reste sur le PC, chaque proposition est expliquée, et chaque
+   correction devient une règle.
+
+## Décision
+
+**Option 3.**
+
+- L'appli lit **tous les dossiers** (sauf Brouillons et Éléments supprimés),
+  dossiers créés par Thierry compris, en synchro delta (ADR 0008).
+- Les mails sont regroupés **par expéditeur** (« Qui m'écrit »). Chaque
+  expéditeur reçoit une catégorie : Banque & assurances, Factures &
+  abonnements, Administration, Achats & livraisons, Voyages, Réseaux sociaux,
+  Notifications, Newsletters & promos, ou Non classé (laissé en place).
+- Indices utilisés, dans l'ordre : règle de Thierry, puis « tu lui écris »
+  (destinataires des Éléments envoyés = **Personnes**, qui restent en boîte de
+  réception), domaine connu, objets des mails, adresse d'envoi en masse,
+  classement « Autres » d'Outlook.
+- Un dossier existant qui joue déjà le rôle (« Ma banque ») est **réutilisé** ;
+  sinon un dossier est créé.
+- Garde-fous codés en dur : un mail avec drapeau ne bouge jamais ; seuls la
+  boîte de réception et l'archive sont rangées (ce que Thierry a déjà classé
+  ailleurs reste) ; un mail non lu récent d'une personne reste.
+- **Jamais de suppression dans le plan.** Les promos de plus d'un an sont
+  seulement *proposées* pour « Éléments supprimés », dans une case décochée
+  par défaut.
+- Chaque correction (« Garder », « Mettre dans Banque »…) devient une
+  **règle** par adresse ou par domaine, stockée dans `rules.json` à côté de la
+  liste des comptes, et gagne sur toute supposition aux analyses suivantes.
+- Chaque rangement appliqué est inscrit dans `history.json` et **annulable**
+  depuis l'appli (actions inverses, ADR 0009).
+
+## Conséquences
+
+- Nouveaux champs synchronisés : nom de l'expéditeur, destinataires (20 au
+  plus) et classement Focus/Autres. Le cache passe sa version 2 (déjà
+  reconstruit par l'ADR 0011).
+- Les listes de domaines sont un point de départ belge et européen, à
+  enrichir ; les règles de Thierry comblent les trous.
+- Supposé : `$select=toRecipients,inferenceClassification` est accepté par la
+  requête delta des messages (à vérifier au premier essai réel).
+- `rules.json` contient des adresses e-mail, en local seulement, comme le
+  cache ; il n'est jamais versionné.

@@ -160,6 +160,74 @@ impl ActionSender for GraphActions {
     }
 }
 
+impl GraphActions {
+    /// Creates a top-level folder named `name` and returns its id.
+    ///
+    /// Creating a folder destroys nothing. A 409 means a folder with that
+    /// name already exists: the caller looks it up instead.
+    ///
+    /// # Errors
+    ///
+    /// The same classification as [`ActionSender::send`]; a name that is
+    /// empty, too long or holds control characters is refused (400) before
+    /// any request.
+    pub async fn create_folder(&self, name: &str) -> Result<String, Failure<SendError>> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 255 || name.chars().any(char::is_control) {
+            return Err(Failure::Fatal(SendError::Rejected { status: 400 }));
+        }
+        let resp = self
+            .http
+            .post(format!("{}mailFolders", self.base))
+            .bearer_auth(self.access_token.reveal())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header("Prefer", IMMUTABLE_IDS)
+            .json(&json!({ "displayName": name }))
+            .send()
+            .await
+            .map_err(|_| Failure::Throttled { retry_after: None })?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(throttle::parse_retry_after);
+        classify(status, retry_after)?;
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_ANSWER as u64)
+        {
+            return Err(Failure::Fatal(SendError::Unavailable {
+                status: Some(status),
+            }));
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|_| Failure::Throttled { retry_after: None })?;
+        if body.len() > MAX_ANSWER {
+            return Err(Failure::Fatal(SendError::Unavailable {
+                status: Some(status),
+            }));
+        }
+        serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("id")
+                    .and_then(|id| id.as_str())
+                    .map(str::to_owned)
+            })
+            .filter(|id| is_graph_id(id))
+            .ok_or(Failure::Fatal(SendError::Unavailable {
+                status: Some(status),
+            }))
+    }
+}
+
+/// Largest answer read when creating a folder.
+const MAX_ANSWER: usize = 64 * 1024;
+
 /// Turns an HTTP status into success, a retry, or a refusal.
 fn classify(
     status: u16,
@@ -172,7 +240,7 @@ fn classify(
         return Err(Failure::Throttled { retry_after });
     }
     match status {
-        400 | 404 | 409 | 410 => Err(Failure::Fatal(SendError::Rejected { status })),
+        400 | 403 | 404 | 409 | 410 => Err(Failure::Fatal(SendError::Rejected { status })),
         other => Err(Failure::Fatal(SendError::Unavailable {
             status: Some(other),
         })),
