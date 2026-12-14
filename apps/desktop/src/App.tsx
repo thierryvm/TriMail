@@ -390,9 +390,9 @@ function PlanScreen(props: {
             <div className="tabular w-20 text-right text-sm">
               {n(g.total)} <span className="text-ink-2">mail{g.total > 1 ? "s" : ""}</span>
             </div>
-            <div className="w-56 text-sm">
+            <div className="w-64 text-sm">
               {g.destination && g.moves > 0 ? (
-                <span className="rounded-md bg-mint-soft px-2 py-1 text-mint-text">
+                <span className="inline-block rounded-md bg-mint-soft px-2 py-1 leading-snug text-mint-text">
                   → {g.destination}
                   {g.destination_is_new ? " (nouveau)" : ""} · {n(g.moves)}
                 </span>
