@@ -1,7 +1,7 @@
 # ADR 0010 — Effacer les jetons de la mémoire après usage
 
 - **Date** : 14 décembre 2026
-- **Statut** : proposée (nouvelle dépendance directe `zeroize`, à valider par Thierry)
+- **Statut** : acceptée (dépendance `zeroize` validée par Thierry le 14 décembre 2026)
 
 ## Contexte
 
