@@ -25,6 +25,8 @@ const PATHS: Record<string, string> = {
   check: "M5 12l5 5 9-10",
   chevron: "M9 6l6 6-6 6",
   search: "M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4",
+  box: "M3 7l9-4 9 4v10l-9 4-9-4zM3 7l9 4 9-4M12 11v10",
+  undo: "M9 14 4 9l5-5M4 9h11a5 5 0 0 1 0 10h-3",
 };
 
 export function Icon({ name, className = "size-5" }: { name: keyof typeof PATHS | string; className?: string }) {

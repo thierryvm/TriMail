@@ -7,7 +7,7 @@ type Props = {
   account: Account | null;
   backup: BackupState | null;
   plan: PlanView | null;
-  lastResult: { result: Applied; undone: boolean } | null;
+  lastResult: { result: Applied; undone: boolean; quarantined?: boolean } | null;
   lastBatch: Batch | undefined;
   onConnect: () => void;
   onGo: (p: Page) => void;
@@ -77,7 +77,10 @@ export function Home(props: Props) {
           <h2 className="font-semibold">{props.lastResult.undone ? "Rangement annulé" : "C'est fait !"}</h2>
           <p className="mt-1 text-sm text-ink-2">
             <b className="tabular text-ink">{n(props.lastResult.result.moved)}</b> mails{" "}
-            {props.lastResult.undone ? "remis à leur place" : "déplacés dans Outlook"}.
+            {props.lastResult.undone ? "remis à leur place" : props.lastResult.quarantined ? "mis en quarantaine" : "déplacés dans Outlook"}.
+            {props.lastResult.quarantined && !props.lastResult.undone && (
+              <> Ils sont dans le dossier « TriMail – Quarantaine » d'Outlook. Rien n'est supprimé : tu les vois, les remets ou vides la quarantaine depuis l'écran Quarantaine.</>
+            )}
             {props.lastResult.result.created.length > 0 && <> Dossiers créés : {props.lastResult.result.created.join(", ")}.</>}
             {props.lastResult.result.skipped > 0 && <> {n(props.lastResult.result.skipped)} avaient déjà bougé ailleurs.</>}
             {props.lastResult.result.not_saved > 0 && (
@@ -86,7 +89,12 @@ export function Home(props: Props) {
             {props.lastResult.result.waiting > 0 && <> {n(props.lastResult.result.waiting)} attendent qu'Outlook réponde.</>}
           </p>
           {!props.lastResult.undone && props.lastBatch && (
-            <div className="mt-3">
+            <div className="mt-3 flex gap-2">
+              {props.lastResult.quarantined && (
+                <Button small onClick={() => props.onGo("quarantine")}>
+                  Voir la quarantaine
+                </Button>
+              )}
               <Button kind="secondary" small onClick={() => props.lastBatch && props.onUndo(props.lastBatch)}>
                 Annuler ce rangement
               </Button>

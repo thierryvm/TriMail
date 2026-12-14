@@ -11,6 +11,7 @@ import {
   type Group,
   type PlanView,
   type Progress,
+  type QuarantineRow,
   type Rule,
   type Target,
   type TreeRow,
@@ -22,10 +23,11 @@ import { Mailbox } from "./screens/Mailbox";
 import { BackupScreen } from "./screens/Backup";
 import { SortScreen } from "./screens/Sort";
 import { TrashScreen } from "./screens/Trash";
+import { QuarantineScreen } from "./screens/Quarantine";
 import { SettingsScreen } from "./screens/Settings";
 import { SenderDrawer } from "./screens/SenderDrawer";
 
-export type Page = "home" | "mailbox" | "backup" | "sort" | "trash" | "settings";
+export type Page = "home" | "mailbox" | "backup" | "sort" | "trash" | "quarantine" | "settings";
 
 const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "home", label: "Accueil", icon: "home" },
@@ -33,6 +35,7 @@ const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "backup", label: "Sauvegarde", icon: "shield" },
   { page: "sort", label: "À ranger", icon: "sort" },
   { page: "trash", label: "À jeter", icon: "trash" },
+  { page: "quarantine", label: "Quarantaine", icon: "box" },
   { page: "settings", label: "Paramètres", icon: "gear" },
 ];
 
@@ -54,7 +57,8 @@ export default function App() {
   const [history, setHistory] = useState<Batch[]>([]);
   const [sortSel, setSortSel] = useState<Set<string>>(new Set());
   const [trashSel, setTrashSel] = useState<Set<string>>(new Set());
-  const [lastResult, setLastResult] = useState<{ result: Applied; undone: boolean } | null>(null);
+  const [lastResult, setLastResult] = useState<{ result: Applied; undone: boolean; quarantined?: boolean } | null>(null);
+  const [quarantine, setQuarantine] = useState<QuarantineRow[] | null>(null);
   const [drawer, setDrawer] = useState<Group | null>(null);
   const [version, setVersion] = useState("");
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
@@ -219,9 +223,12 @@ export default function App() {
     );
     if (!result) return;
     setHistory(await api.history());
-    setLastResult({ result, undone: false });
+    setLastResult({ result, undone: false, quarantined: kind === "trash" });
     if (kind === "sort") setSortSel(new Set());
-    else setTrashSel(new Set());
+    else {
+      setTrashSel(new Set());
+      setQuarantine(null);
+    }
     try {
       showPlan(await api.replan(account.id));
     } catch {
@@ -230,12 +237,52 @@ export default function App() {
     setPage("home");
   };
 
+  const loadQuarantine = async () => {
+    if (!account) return;
+    const rows = await run("J'ouvre la quarantaine…", () => api.quarantine(account.id));
+    if (rows) setQuarantine(rows);
+  };
+
+  useEffect(() => {
+    if (page === "quarantine" && quarantine === null) void loadQuarantine();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page]);
+
+  const afterQuarantine = async (text: string) => {
+    setHistory(await api.history());
+    setNotice(text);
+    if (account) {
+      try {
+        setQuarantine(await api.quarantine(account.id));
+        if (plan) showPlan(await api.replan(account.id));
+      } catch {
+        /* refreshed at the next visit */
+      }
+    }
+  };
+
+  const release = async (ids: string[]) => {
+    if (!account) return;
+    const result = await run("Je remets ces mails à leur place…", () => api.release(account.id, ids));
+    if (result) await afterQuarantine(`${n(result.moved)} mail${result.moved > 1 ? "s" : ""} remis à leur place.`);
+  };
+
+  const emptyQuarantine = async () => {
+    if (!account) return;
+    const result = await run("Je vide la quarantaine…", () => api.emptyQuarantine(account.id));
+    if (result)
+      await afterQuarantine(
+        `Quarantaine vidée : ${n(result.moved)} mails sont dans les Éléments supprimés d'Outlook, et toujours dans ta sauvegarde.`,
+      );
+  };
+
   const undo = async (batch: Batch) => {
     if (!account) return;
     const result = await run("J'annule ce rangement…", () => api.undo(account.id, batch.at));
     if (!result) return;
     setHistory(await api.history());
     setLastResult({ result, undone: true });
+    setQuarantine(null);
     setPage("home");
   };
 
@@ -272,6 +319,7 @@ export default function App() {
   const counts: Partial<Record<Page, number>> = {
     sort: plan?.move_count,
     trash: plan?.cleanup_count,
+    quarantine: quarantine?.length,
   };
 
   return (
@@ -394,6 +442,16 @@ export default function App() {
               onAnalyse={analyse}
               onOpen={setDrawer}
               onApply={() => apply("trash")}
+              onGoBackup={() => setPage("backup")}
+            />
+          )}
+          {page === "quarantine" && (
+            <QuarantineScreen
+              rows={quarantine}
+              hasBackup={hasBackup}
+              onLoad={loadQuarantine}
+              onRelease={release}
+              onEmpty={emptyQuarantine}
               onGoBackup={() => setPage("backup")}
             />
           )}
