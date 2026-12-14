@@ -129,6 +129,9 @@ export type BackupState = {
   last: BackupInfo | null;
 };
 
+export type UpdateInfo = { version: string; current: string; notes: string | null };
+export type UpdateProgress = { done: number; total: number | null };
+
 export const api = {
   accounts: () => invoke<Account[]>("accounts"),
   login: () => invoke<Account>("login"),
@@ -150,6 +153,11 @@ export const api = {
   pickBackupDir: () => invoke<{ backup_dir: string | null } | null>("pick_backup_dir"),
   backup: (account: string) => invoke<BackupInfo>("backup", { account }),
   openBackupDir: (account: string) => invoke<void>("open_backup_dir", { account }),
+  appVersion: () => invoke<string>("app_version"),
+  checkUpdate: () => invoke<UpdateInfo | null>("check_update"),
+  installUpdate: () => invoke<void>("install_update"),
+  onUpdateProgress: (cb: (p: UpdateProgress) => void): Promise<UnlistenFn> =>
+    listen<UpdateProgress>("update-progress", (event) => cb(event.payload)),
   onProgress: (cb: (p: Progress) => void): Promise<UnlistenFn> =>
     listen<Progress>("progress", (event) => cb(event.payload)),
   onBackupProgress: (cb: (p: BackupProgress) => void): Promise<UnlistenFn> =>

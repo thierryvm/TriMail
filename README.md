@@ -1,45 +1,136 @@
-# TriMail
+<p align="center">
+  <img src="assets/brand/trimail-icon.svg" width="88" alt="">
+</p>
 
-Application personnelle pour trier et ranger une boîte Hotmail / Outlook.com :
-structure des dossiers, déplacement des mails, règles, nettoyage du spam.
+<h1 align="center">TriMail</h1>
 
-Elle parle à la boîte via **Microsoft Graph**, avec un compte Microsoft personnel.
-Écrite en **Rust**, d'abord en ligne de commande.
+<p align="center">
+  <b>Ta boîte Hotmail / Outlook.com enfin rangée, sans rien perdre.</b><br>
+  Une appli Windows qui lit toute ta boîte, te propose un plan de rangement complet,
+  et ne touche à rien sans ton accord. Tout reste sur ton PC.
+</p>
 
-## État
+<p align="center">
+  <a href="https://github.com/thierryvm/TriMail/releases/latest"><b>⬇ Télécharger pour Windows</b></a>
+  ·
+  <a href="#comment-ça-marche">Comment ça marche</a>
+  ·
+  <a href="SECURITY.md">Sécurité et vie privée</a>
+</p>
 
-Démarrage. Rien ne touche encore à la boîte mail.
+![L'écran « À ranger » : chaque expéditeur, où TriMail propose de le ranger, et pourquoi](docs/captures/sort.png)
 
-## Prérequis
+<sub>Toutes les captures utilisent des données inventées.</sub>
 
-- Rust (la version est fixée par `rust-toolchain.toml`, `rustup` l'installe tout seul).
-- Une application enregistrée dans Microsoft Entra : voir
-  [`docs/setup/enregistrement-entra.md`](docs/setup/enregistrement-entra.md).
+---
 
-## Commandes
+## Pourquoi TriMail ?
+
+Après des années, une boîte mail devient un grenier : des milliers de mails dans la boîte de
+réception, des dossiers créés à la va-vite, des promos de 2019, et cette facture importante
+qu'on ne retrouve jamais. Ranger à la main prend des soirées entières. Les règles d'Outlook
+aident pour le courrier qui arrive, mais pas pour tout ce qui est déjà là.
+
+TriMail fait le gros du travail à ta place, comme un assistant qui connaît le métier :
+
+- il **lit toute la boîte**, chaque dossier et chaque sous-dossier ;
+- il **comprend comment tu ranges déjà** (« les mails d'Ethias vont dans 02 Assurances / Ethias ») et s'en sert ;
+- il **propose un plan complet** : quoi ranger, où, et pourquoi, expéditeur par expéditeur ;
+- **tu valides** ce que tu veux, d'un clic, et tu peux tout annuler ensuite.
+
+## Ce que fait TriMail
+
+| | |
+|---|---|
+| 🛡️ **Sauvegarde d'abord** | Avant toute action, TriMail copie chaque mail sur ton PC en fichier `.eml` (pièces jointes comprises), dans les mêmes dossiers que dans Outlook. Un double-clic sur un `.eml` l'ouvre dans Outlook. Sans sauvegarde, le bouton « Ranger » reste grisé. |
+| 🗂️ **État de ma boîte** | Tout l'arbre de tes dossiers, avec le nombre de mails et de non-lus de chacun. |
+| 🧭 **À ranger** | Un plan par expéditeur, regroupé par société (MediaMarkt et ses cinq adresses ne font qu'un). Factures, assurances, santé, administration, achats, newsletters… Rien n'est coché d'office. |
+| ✏️ **Corriger** | Pas d'accord ? Choisis un de tes vrais dossiers, « Ne pas toucher », « À jeter » ou un nouveau dossier. TriMail retient ta correction pour toutes les analyses suivantes. |
+| 👀 **Voir avant de décider** | Un clic sur un expéditeur montre ses mails, et un clic sur un mail l'ouvre (en texte simple, sans image espionne). |
+| 🗑️ **À jeter** | Les vieilles promos partent dans un dossier « TriMail – Quarantaine » que toi seul vides. Rien n'est jamais supprimé pour de bon. |
+| ↩️ **Tout s'annule** | Chaque rangement est gardé dans l'historique et peut être défait. |
+| 📊 **Rapport** | Exporte toute l'analyse en un fichier qui s'ouvre dans Excel. |
+| 🔄 **Mises à jour** | TriMail te prévient quand une nouvelle version existe et s'installe d'un clic. Chaque version est signée : une fausse mise à jour est refusée. |
+
+<table>
+  <tr>
+    <td><img src="docs/captures/home.png" alt="Accueil : les quatre étapes, sauvegarde d'abord"></td>
+    <td><img src="docs/captures/tree.png" alt="État de ma boîte : l'arbre des dossiers"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/captures/correct.png" alt="Le menu Corriger avec les vrais dossiers"></td>
+    <td><img src="docs/captures/drawer.png" alt="Les mails d'un expéditeur"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/captures/backup.png" alt="La sauvegarde"></td>
+    <td><img src="docs/captures/trash.png" alt="À jeter : la quarantaine"></td>
+  </tr>
+</table>
+
+## Comment ça marche
+
+1. **Installe** TriMail : télécharge `TriMail_…_x64-setup.exe` dans les
+   [releases](https://github.com/thierryvm/TriMail/releases/latest) et double-clique dessus.
+   Pas besoin de droits administrateur.
+2. **Connecte ta boîte** : TriMail ouvre la page de connexion de Microsoft. Ton mot de passe
+   reste chez Microsoft ; TriMail ne le voit jamais.
+3. **Choisis où ranger la sauvegarde** (un dossier de ton PC ou un disque externe), puis
+   **sauvegarde ta boîte**.
+4. **Analyse** : TriMail lit tes dossiers et prépare le plan.
+5. **Vérifie, corrige, coche**, puis clique sur **Ranger**. Les vieilles promos se traitent à
+   part, dans « À jeter ».
+
+Sous le capot, TriMail parle à ta boîte par **Microsoft Graph**, l'interface officielle de
+Microsoft. Il garde une copie des en-têtes (expéditeur, objet, date) dans une petite base
+locale pour analyser vite, et ne déplace un mail qu'avec l'interface officielle, jamais en le
+supprimant.
+
+## Vie privée et sécurité
+
+En bref : **tes mails ne vont nulle part ailleurs que chez Microsoft et sur ton PC.**
+
+- Aucun serveur TriMail, aucun compte TriMail, aucune statistique, aucune publicité.
+- Les jetons de connexion sont dans le coffre-fort de Windows (Gestionnaire d'identification),
+  jamais dans un fichier.
+- Rien n'est supprimé pour de bon ; tout déplacement s'annule.
+- Le code est ouvert : chacun peut vérifier ce qu'il fait.
+
+Tous les détails, et comment signaler une faille : [SECURITY.md](SECURITY.md).
+
+## Feuille de route
+
+- ✅ Analyse et plan de rangement, corrections qui deviennent des règles
+- ✅ Sauvegarde complète, quarantaine, annulation
+- ✅ Mises à jour signées dans l'appli
+- ⏳ Restaurer depuis une sauvegarde
+- ⏳ Gmail et autres boîtes (IMAP)
+- ⏳ Tri continu des nouveaux mails
+
+## Pour les développeurs
+
+TriMail est écrit en **Rust** (cœur et appli) avec une interface **Tauri 2 + React + Tailwind**.
+
+```
+crates/trimail-core   le cœur : Microsoft Graph, cache SQLite, analyse, sauvegarde, file d'actions
+crates/trimail-cli    une ligne de commande, simple client du cœur
+apps/desktop          l'appli à double-cliquer (Tauri 2)
+docs/adr              chaque décision d'architecture, expliquée
+```
 
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo run -p trimail-cli
+cd apps/desktop && npm ci && npm run tauri dev
 ```
 
-## Décisions
+Pour faire tourner ta propre version, enregistre une application dans Microsoft Entra
+([guide](docs/setup/enregistrement-entra.md)) et donne son identifiant dans la variable
+`TRIMAIL_CLIENT_ID`. L'appli publiée intègre l'identifiant de l'application TriMail, qui n'est
+pas un secret.
 
 Chaque choix d'architecture a son ADR dans [`docs/adr/`](docs/adr/).
 
-## Sécurité
+## Licence
 
-- Aucun secret dans git. L'application est un client public : il n'y a pas de
-  « client secret ».
-- Le Client ID n'est pas secret, mais il reste hors du dépôt (variable
-  d'environnement `TRIMAIL_CLIENT_ID`), pour que chacun utilise sa propre appli.
-- Les jetons d'accès sont rangés dans le trousseau du système (Windows Credential
-  Manager, macOS Keychain, Secret Service sous Linux), jamais dans un fichier.
-
-## Organisation du code
-
-- `crates/trimail-core` : le cœur (Microsoft Graph, cache, file d'actions). Aucune interface.
-- `crates/trimail-cli` : la ligne de commande, un simple client du cœur.
-- `apps/desktop` : l'appli à double-cliquer (Tauri 2, React, Tailwind). L'installeur Windows est construit par GitHub (workflow « Appli Windows »).
+Voir [LICENSE](LICENSE).

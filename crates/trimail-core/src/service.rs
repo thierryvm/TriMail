@@ -198,7 +198,13 @@ impl Service {
     ///
     /// [`ServiceError::Config`] without a client id, or an account-list error.
     pub fn open() -> Result<Self, ServiceError> {
-        let raw = std::env::var(CLIENT_ID_ENV).unwrap_or_default();
+        // The variable wins (developers, other Entra apps); the published
+        // app carries the id it was built with. A client id is not a secret.
+        let raw = std::env::var(CLIENT_ID_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| option_env!("TRIMAIL_CLIENT_ID").map(str::to_owned))
+            .unwrap_or_default();
         let client_id = ClientId::parse(&raw).map_err(|_| ServiceError::Config)?;
         Ok(Self {
             client_id,

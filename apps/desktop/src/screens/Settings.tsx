@@ -1,4 +1,4 @@
-import { CATEGORY_LABELS, n, when, type Account, type BackupState, type Batch, type Rule, type Target } from "../api";
+import { CATEGORY_LABELS, n, when, type Account, type BackupState, type Batch, type Rule, type Target, type UpdateInfo } from "../api";
 import { Button, Card, Icon, PageTitle } from "../ui";
 
 type Props = {
@@ -11,6 +11,11 @@ type Props = {
   onPick: () => void;
   onForget: (sender: string) => void;
   onUndo: (b: Batch) => void;
+  version: string;
+  update: UpdateInfo | null;
+  checking: boolean;
+  onCheck: () => void;
+  onInstall: () => void;
 };
 
 function describe(target: Target): string {
@@ -31,6 +36,25 @@ export function SettingsScreen(props: Props) {
     <>
       <PageTitle title="Paramètres" subtitle="Tes comptes, le dossier de sauvegarde, les règles que TriMail a apprises de tes corrections, et l'historique des rangements." />
       <div className="grid gap-4 lg:grid-cols-2">
+        <Card className="lg:col-span-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="min-w-0 flex-1">
+              <h2 className="font-semibold">Mises à jour</h2>
+              <p className="mt-1 text-sm text-ink-2">
+                {props.update
+                  ? `TriMail ${props.update.version} est disponible (tu as la ${props.update.current}).`
+                  : `Tu as TriMail ${props.version || "…"}. TriMail vérifie à chaque démarrage s'il existe une nouvelle version signée.`}
+              </p>
+            </div>
+            {props.update ? (
+              <Button onClick={props.onInstall}>Mettre à jour</Button>
+            ) : (
+              <Button kind="secondary" small onClick={props.onCheck} disabled={props.checking}>
+                {props.checking ? "Vérification…" : "Vérifier maintenant"}
+              </Button>
+            )}
+          </div>
+        </Card>
         <Card>
           <h2 className="font-semibold">Comptes</h2>
           <ul className="mt-3 space-y-2">

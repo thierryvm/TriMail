@@ -473,8 +473,79 @@ fn open_backup_dir(account: String) -> Result<(), UiError> {
         .map_err(|_| UiError("impossible d'ouvrir le dossier".to_owned()))
 }
 
+/// This TriMail's version.
+#[tauri::command]
+fn app_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// A newer TriMail, as the release page describes it.
+#[derive(Serialize)]
+struct UpdateView {
+    version: String,
+    current: String,
+    notes: Option<String>,
+}
+
+/// Asks the release page whether a newer, signed TriMail exists.
+/// `None` when this one is the latest, or when the page cannot be read
+/// (no network): the app simply carries on.
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle) -> Result<Option<UpdateView>, UiError> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app
+        .updater()
+        .map_err(|_| UiError("vérification des mises à jour indisponible".to_owned()))?;
+    match updater.check().await {
+        Ok(Some(update)) => Ok(Some(UpdateView {
+            version: update.version.clone(),
+            current: update.current_version.clone(),
+            notes: update.body.clone(),
+        })),
+        Ok(None) | Err(_) => Ok(None),
+    }
+}
+
+/// Progress of an update download.
+#[derive(Clone, Serialize)]
+struct UpdateProgress {
+    done: u64,
+    total: Option<u64>,
+}
+
+/// Downloads the update, checks its signature, installs it and restarts
+/// TriMail. A file whose signature does not match TriMail's public key is
+/// refused.
+#[tauri::command]
+async fn install_update(app: tauri::AppHandle) -> Result<(), UiError> {
+    use tauri_plugin_updater::UpdaterExt;
+    let failed =
+        || UiError("la mise à jour n'a pas pu être installée ; réessaie plus tard".to_owned());
+    let update = app
+        .updater()
+        .map_err(|_| failed())?
+        .check()
+        .await
+        .map_err(|_| failed())?
+        .ok_or_else(|| UiError("tu as déjà la dernière version".to_owned()))?;
+    let mut done: u64 = 0;
+    let emitter = app.clone();
+    update
+        .download_and_install(
+            move |chunk, total| {
+                done = done.saturating_add(chunk as u64);
+                let _ = emitter.emit("update-progress", UpdateProgress { done, total });
+            },
+            || {},
+        )
+        .await
+        .map_err(|_| failed())?;
+    app.restart();
+}
+
 fn main() {
     let built = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Shared::default())
         .invoke_handler(tauri::generate_handler![
             accounts,
@@ -495,7 +566,10 @@ fn main() {
             backup_state,
             pick_backup_dir,
             backup,
-            open_backup_dir
+            open_backup_dir,
+            check_update,
+            install_update,
+            app_version
         ])
         .run(tauri::generate_context!());
     if let Err(err) = built {

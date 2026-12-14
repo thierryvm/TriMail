@@ -14,6 +14,7 @@ import {
   type Rule,
   type Target,
   type TreeRow,
+  type UpdateInfo,
 } from "./api";
 import { Bar, Button, Icon, Logo } from "./ui";
 import { Home } from "./screens/Home";
@@ -55,6 +56,9 @@ export default function App() {
   const [trashSel, setTrashSel] = useState<Set<string>>(new Set());
   const [lastResult, setLastResult] = useState<{ result: Applied; undone: boolean } | null>(null);
   const [drawer, setDrawer] = useState<Group | null>(null);
+  const [version, setVersion] = useState("");
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [checking, setChecking] = useState(false);
 
   const refreshBackup = useCallback(async (acc: Account | null) => {
     if (!acc) return;
@@ -77,13 +81,19 @@ export default function App() {
       .catch((e) => setError(errorText(e)));
     api.history().then(setHistory).catch(() => {});
     api.rules().then(setRules).catch(() => {});
+    api.appVersion().then(setVersion).catch(() => {});
+    api.checkUpdate().then(setUpdate).catch(() => {});
     const offA = api.onProgress(setProgress);
+    const offU = api.onUpdateProgress((p) =>
+      setProgress({ step: "Téléchargement de la nouvelle version", done: Math.round(p.done / 1024), total: p.total ? Math.round(p.total / 1024) : 0 }),
+    );
     const offB = api.onBackupProgress((p) =>
       setProgress({ step: p.folder ? `Dossier « ${p.folder} »` : "Finalisation", done: p.done, total: p.total }),
     );
     return () => {
       offA.then((stop) => stop());
       offB.then((stop) => stop());
+      offU.then((stop) => stop());
     };
   }, [refreshBackup]);
 
@@ -229,6 +239,25 @@ export default function App() {
     setPage("home");
   };
 
+  const checkNow = async () => {
+    setChecking(true);
+    try {
+      const found = await api.checkUpdate();
+      setUpdate(found);
+      if (!found) setNotice(`Tu as la dernière version de TriMail (${version}).`);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const installUpdate = async () => {
+    await run(
+      `Mise à jour vers TriMail ${update?.version ?? ""}…`,
+      () => api.installUpdate(),
+      "TriMail vérifie la signature de la nouvelle version, l'installe, puis redémarre tout seul.",
+    );
+  };
+
   const exportReport = async () => {
     if (!account) return;
     try {
@@ -290,8 +319,18 @@ export default function App() {
             );
           })}
         </ul>
-        <p className="mt-auto px-3 text-xs leading-relaxed text-ink-2">
+        {update && (
+          <div className="mx-1 mt-auto rounded-xl bg-accent-soft p-3 text-sm">
+            <div className="font-semibold text-accent-text">TriMail {update.version} est disponible</div>
+            <p className="mt-0.5 text-xs text-ink-2">Tu as la {update.current}.</p>
+            <div className="mt-2">
+              <Button small onClick={installUpdate}>Mettre à jour</Button>
+            </div>
+          </div>
+        )}
+        <p className={`${update ? "mt-3" : "mt-auto"} px-3 text-xs leading-relaxed text-ink-2`}>
           Rien ne bouge sans ton accord. Tout est annulable, et rien n'est jamais supprimé pour de bon.
+          {version && <span className="mt-1 block">Version {version}</span>}
         </p>
       </nav>
 
@@ -369,6 +408,11 @@ export default function App() {
               onPick={pickDir}
               onForget={forget}
               onUndo={undo}
+              version={version}
+              update={update}
+              checking={checking}
+              onCheck={checkNow}
+              onInstall={installUpdate}
             />
           )}
         </div>
