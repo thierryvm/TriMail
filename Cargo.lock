@@ -2138,10 +2138,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "trimail"
+name = "trimail-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "trimail-core",
+]
+
+[[package]]
+name = "trimail-core"
+version = "0.1.0"
+dependencies = [
  "keyring",
  "oauth2",
  "reqwest",

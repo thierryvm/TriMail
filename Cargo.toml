@@ -1,13 +1,15 @@
-[package]
-name = "trimail"
+[workspace]
+resolver = "3"
+members = ["crates/trimail-core", "crates/trimail-cli"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
-description = "Personal Hotmail/Outlook.com mailbox sorter built on Microsoft Graph"
 license-file = "LICENSE"
 publish = false
 
-[dependencies]
+[workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }
 keyring = "4.2"
 oauth2 = "5.0"
@@ -19,10 +21,10 @@ thiserror = "2.0"
 tokio = { version = "1.54", features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
 zeroize = "1.9"
 
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
 
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
