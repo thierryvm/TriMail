@@ -13,8 +13,12 @@ use serde::Serialize;
 use tauri::{Emitter, State};
 use trimail::accounts::Account;
 use trimail::analysis::{self, Category, Destination, Plan, Rule};
+use trimail::backup::BackupProgress;
 use trimail::folders::MailFolder;
-use trimail::service::{Applied, Batch, Progress, Selection, Service, ServiceError};
+use trimail::graph_actions::MessageText;
+use trimail::service::{
+    Applied, BackupInfo, Batch, MessageRow, Progress, Selection, Service, ServiceError, Settings,
+};
 
 /// What the app remembers between two commands.
 #[derive(Default)]
@@ -68,6 +72,9 @@ where
 struct GroupView {
     address: String,
     name: Option<String>,
+    addresses: Vec<String>,
+    stay_note: Option<String>,
+    cleanup: usize,
     category: Category,
     category_label: &'static str,
     reason: String,
@@ -104,7 +111,7 @@ fn view(plan: &Plan, folders: usize) -> PlanView {
         folders,
         new_folders: plan.new_folders.clone(),
         move_count: plan.move_count,
-        cleanup_count: plan.optional_cleanup.len(),
+        cleanup_count: plan.cleanup_count,
         by_category: plan
             .by_category
             .iter()
@@ -120,6 +127,9 @@ fn view(plan: &Plan, folders: usize) -> PlanView {
             .map(|g| GroupView {
                 address: g.address.clone(),
                 name: g.name.clone(),
+                addresses: g.addresses.iter().take(5).cloned().collect(),
+                stay_note: g.stay_note.clone(),
+                cleanup: g.cleanup.len(),
                 category: g.category,
                 category_label: g.category.label(),
                 reason: g.reason.clone(),
@@ -190,9 +200,10 @@ async fn apply(
     memory: State<'_, Shared>,
     account: String,
     senders: Vec<String>,
-    cleanup: bool,
+    trash: Vec<String>,
 ) -> Result<Applied, UiError> {
-    if senders.len() > 100_000 || senders.iter().any(|s| s.len() > 320) {
+    let odd = |list: &[String]| list.len() > 100_000 || list.iter().any(|s| s.len() > 320);
+    if odd(&senders) || odd(&trash) {
         return Err(UiError("sélection invalide".to_owned()));
     }
     let (plan, tree) = {
@@ -204,7 +215,7 @@ async fn apply(
             .ok_or_else(|| UiError("lance d'abord l'analyse".to_owned()))?;
         (plan, mem.trees.get(&account).cloned().unwrap_or_default())
     };
-    let selection = Selection { senders, cleanup };
+    let selection = Selection { senders, trash };
     off_thread(move || async move {
         Ok(service()?
             .apply(&account, &plan, &selection, &tree, |p: Progress| {
@@ -213,6 +224,79 @@ async fn apply(
             .await?)
     })
     .await
+}
+
+/// One of Thierry's folders, for the "Corriger" menu.
+#[derive(Serialize)]
+struct FolderView {
+    /// Full path, `Parent / Child`.
+    path: String,
+    /// Its own name, what a rule stores.
+    name: String,
+    total: u64,
+}
+
+#[tauri::command]
+fn folders(memory: State<'_, Shared>, account: String) -> Result<Vec<FolderView>, UiError> {
+    let mem = memory.lock().map_err(|_| lost())?;
+    let tree = mem.trees.get(&account).cloned().unwrap_or_default();
+    let paths = analysis::folder_paths(&tree);
+    let mut list: Vec<FolderView> = tree
+        .iter()
+        .filter(|f| f.well_known.is_none() || f.well_known.as_deref() == Some("archive"))
+        .filter(|f| f.name != trimail::service::QUARANTINE)
+        .map(|f| FolderView {
+            path: paths
+                .get(&f.id)
+                .map_or_else(|| f.name.clone(), |(p, _)| p.clone()),
+            name: f.name.clone(),
+            total: f.total,
+        })
+        .collect();
+    list.sort_by_key(|f| f.path.to_lowercase());
+    Ok(list)
+}
+
+#[tauri::command]
+fn messages(
+    memory: State<'_, Shared>,
+    account: String,
+    group: String,
+) -> Result<Vec<MessageRow>, UiError> {
+    if group.len() > 320 {
+        return Err(UiError("expéditeur invalide".to_owned()));
+    }
+    let (plan, tree) = {
+        let mem = memory.lock().map_err(|_| lost())?;
+        (
+            mem.plans.get(&account).cloned(),
+            mem.trees.get(&account).cloned().unwrap_or_default(),
+        )
+    };
+    Ok(service()?.messages_of(&account, &group, plan.as_ref(), &tree)?)
+}
+
+#[tauri::command]
+async fn open_message(account: String, id: String) -> Result<MessageText, UiError> {
+    if id.len() > 512 {
+        return Err(UiError("mail invalide".to_owned()));
+    }
+    off_thread(move || async move { Ok(service()?.open_message(&account, &id).await?) }).await
+}
+
+#[tauri::command]
+fn export_report(memory: State<'_, Shared>, account: String) -> Result<String, UiError> {
+    let (plan, tree) = {
+        let mem = memory.lock().map_err(|_| lost())?;
+        let plan = mem
+            .plans
+            .get(&account)
+            .cloned()
+            .ok_or_else(|| UiError("lance d'abord l'analyse".to_owned()))?;
+        (plan, mem.trees.get(&account).cloned().unwrap_or_default())
+    };
+    let path = service()?.export_report(&account, &plan, &tree, &analysis::today_iso())?;
+    Ok(path.display().to_string())
 }
 
 #[tauri::command]
@@ -240,6 +324,155 @@ fn remove_rule(sender: String) -> Result<Vec<Rule>, UiError> {
     Ok(service()?.remove_rule(&sender)?)
 }
 
+/// One folder of the "État de ma boîte" tree.
+#[derive(Serialize)]
+struct TreeRow {
+    id: String,
+    name: String,
+    path: String,
+    depth: usize,
+    total: u64,
+    unread: u64,
+    /// `inbox`, `archive`... for Outlook's own folders.
+    well_known: Option<String>,
+}
+
+/// The tree in Outlook's order: Outlook's own folders first, then
+/// Thierry's, children under their parent.
+fn tree_rows(tree: &[MailFolder]) -> Vec<TreeRow> {
+    let ids: std::collections::HashSet<&str> = tree.iter().map(|f| f.id.as_str()).collect();
+    let mut rows = Vec::new();
+    let order = |list: &mut Vec<&MailFolder>| {
+        list.sort_by(|a, b| {
+            b.well_known
+                .is_some()
+                .cmp(&a.well_known.is_some())
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+    };
+    let mut roots: Vec<&MailFolder> = tree
+        .iter()
+        .filter(|f| f.parent_id.as_deref().is_none_or(|p| !ids.contains(p)))
+        .collect();
+    order(&mut roots);
+    let mut stack: Vec<(&MailFolder, usize, String)> = roots
+        .into_iter()
+        .rev()
+        .map(|f| (f, 0, f.name.clone()))
+        .collect();
+    while let Some((folder, depth, path)) = stack.pop() {
+        if rows.len() > trimail::folders::MAX_FOLDERS {
+            break;
+        }
+        let mut children: Vec<&MailFolder> = tree
+            .iter()
+            .filter(|f| f.parent_id.as_deref() == Some(folder.id.as_str()))
+            .collect();
+        order(&mut children);
+        if depth < 32 {
+            for child in children.into_iter().rev() {
+                stack.push((child, depth + 1, format!("{path} / {}", child.name)));
+            }
+        }
+        rows.push(TreeRow {
+            id: folder.id.clone(),
+            name: folder.name.clone(),
+            path,
+            depth,
+            total: folder.total,
+            unread: folder.unread,
+            well_known: folder.well_known.clone(),
+        });
+    }
+    rows
+}
+
+/// Reads the folder tree (quick: no mail is read).
+#[tauri::command]
+async fn mailbox(memory: State<'_, Shared>, account: String) -> Result<Vec<TreeRow>, UiError> {
+    let id = account.clone();
+    let tree = off_thread(move || async move { Ok(service()?.folder_tree(&id).await?) }).await?;
+    let rows = tree_rows(&tree);
+    let mut mem = memory.lock().map_err(|_| lost())?;
+    mem.trees.insert(account, tree);
+    Ok(rows)
+}
+
+/// Settings and the state of the backup of `account`.
+#[derive(Serialize)]
+struct BackupView {
+    settings: Settings,
+    location: Option<String>,
+    last: Option<BackupInfo>,
+}
+
+#[tauri::command]
+fn backup_state(account: String) -> Result<BackupView, UiError> {
+    let svc = service()?;
+    Ok(BackupView {
+        settings: svc.settings()?,
+        location: svc
+            .backup_location(&account)?
+            .map(|p| p.display().to_string()),
+        last: svc.backup_info(&account)?,
+    })
+}
+
+/// Lets Thierry choose the backup folder with Windows' own folder picker.
+/// Returns `None` when he closes it without choosing.
+#[tauri::command]
+async fn pick_backup_dir() -> Result<Option<Settings>, UiError> {
+    let chosen = tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .set_title("Où ranger les sauvegardes de TriMail ?")
+            .pick_folder()
+    })
+    .await
+    .map_err(|_| lost())?;
+    match chosen {
+        Some(dir) => Ok(Some(service()?.set_backup_dir(&dir)?)),
+        None => Ok(None),
+    }
+}
+
+/// Saves the whole mailbox as `.eml` files. Progress goes out as
+/// `backup-progress` events.
+#[tauri::command]
+async fn backup(app: tauri::AppHandle, account: String) -> Result<BackupInfo, UiError> {
+    off_thread(move || async move {
+        Ok(service()?
+            .backup(&account, |p: BackupProgress| {
+                let _ = app.emit("backup-progress", p);
+            })
+            .await?)
+    })
+    .await
+}
+
+/// Opens the backup folder in the file explorer. The path comes from the
+/// settings, never from the web view.
+#[tauri::command]
+fn open_backup_dir(account: String) -> Result<(), UiError> {
+    let Some(dir) = service()?.backup_location(&account)? else {
+        return Err(UiError(
+            "choisis d'abord un dossier de sauvegarde".to_owned(),
+        ));
+    };
+    std::fs::create_dir_all(&dir).map_err(|_| UiError("dossier inaccessible".to_owned()))?;
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(&dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| UiError("impossible d'ouvrir le dossier".to_owned()))
+}
+
 fn main() {
     let built = tauri::Builder::default()
         .manage(Shared::default())
@@ -249,11 +482,20 @@ fn main() {
             analyse,
             replan,
             apply,
+            folders,
+            messages,
+            open_message,
+            export_report,
             history,
             undo,
             rules,
             add_rule,
-            remove_rule
+            remove_rule,
+            mailbox,
+            backup_state,
+            pick_backup_dir,
+            backup,
+            open_backup_dir
         ])
         .run(tauri::generate_context!());
     if let Err(err) = built {

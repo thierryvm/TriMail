@@ -36,7 +36,7 @@ pub fn is_graph_id(id: &str) -> bool {
 }
 
 /// `id` escaped for a URL path segment (`+`, `/` and `=` are escaped).
-fn path_segment(id: &str) -> String {
+pub(crate) fn path_segment(id: &str) -> String {
     let mut out = String::with_capacity(id.len());
     for c in id.chars() {
         match c {
@@ -225,6 +225,116 @@ impl GraphActions {
     }
 }
 
+/// A message as Thierry reads it in the app: plain text only, so no
+/// script, remote image or tracking pixel can run (ADR 0003).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MessageText {
+    /// Subject line.
+    pub subject: String,
+    /// Sender address.
+    pub from: String,
+    /// Sender name.
+    pub from_name: String,
+    /// Recipient addresses.
+    pub to: Vec<String>,
+    /// `receivedDateTime`.
+    pub received: String,
+    /// Body, converted to text by Outlook, cut at [`MAX_BODY_CHARS`].
+    pub body: String,
+}
+
+/// Longest body shown, in characters.
+pub const MAX_BODY_CHARS: usize = 200_000;
+
+/// Largest answer read when opening a message.
+const MAX_MESSAGE: usize = 4 * 1024 * 1024;
+
+impl GraphActions {
+    /// Reads one message as plain text. Reading does not mark it as read.
+    ///
+    /// # Errors
+    ///
+    /// The same classification as [`ActionSender::send`].
+    pub async fn read_text(&self, id: &str) -> Result<MessageText, Failure<SendError>> {
+        if !is_graph_id(id) {
+            return Err(Failure::Fatal(SendError::Rejected { status: 400 }));
+        }
+        let url = format!(
+            "{}messages/{}?$select=subject,from,toRecipients,receivedDateTime,body",
+            self.base,
+            path_segment(id)
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(self.access_token.reveal())
+            .header(reqwest::header::ACCEPT, "application/json")
+            .header(
+                "Prefer",
+                format!(r#"outlook.body-content-type="text", {IMMUTABLE_IDS}"#),
+            )
+            .send()
+            .await
+            .map_err(|_| Failure::Throttled { retry_after: None })?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(throttle::parse_retry_after);
+        classify(status, retry_after)?;
+        let too_big = || {
+            Failure::Fatal(SendError::Unavailable {
+                status: Some(status),
+            })
+        };
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_MESSAGE as u64)
+        {
+            return Err(too_big());
+        }
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|_| Failure::Throttled { retry_after: None })?;
+        if body.len() > MAX_MESSAGE {
+            return Err(too_big());
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| too_big())?;
+        Ok(parse_message_text(&value))
+    }
+}
+
+fn parse_message_text(value: &serde_json::Value) -> MessageText {
+    let text = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let to = value
+        .get("toRecipients")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|r| r.pointer("/emailAddress/address").and_then(|a| a.as_str()))
+                .take(50)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    MessageText {
+        subject: text("/subject"),
+        from: text("/from/emailAddress/address"),
+        from_name: text("/from/emailAddress/name"),
+        to,
+        received: text("/receivedDateTime"),
+        body: text("/body/content").chars().take(MAX_BODY_CHARS).collect(),
+    }
+}
+
 /// Largest answer read when creating a folder.
 const MAX_ANSWER: usize = 64 * 1024;
 
@@ -301,6 +411,23 @@ mod tests {
         assert_eq!(request_for(&mv("A1?x=1", "inbox")), None);
         assert_eq!(request_for(&mv("", "inbox")), None);
         assert_eq!(request_for(&mv(&"a".repeat(MAX_ID + 1), "inbox")), None);
+    }
+
+    #[test]
+    fn message_text_is_parsed() {
+        let value = json!({
+            "subject": "Hi",
+            "from": { "emailAddress": { "address": "a@b.be", "name": "A" } },
+            "toRecipients": [{ "emailAddress": { "address": "me@x.be" } }],
+            "receivedDateTime": "2026-12-01T10:00:00Z",
+            "body": { "contentType": "text", "content": "Hello" }
+        });
+        let text = parse_message_text(&value);
+        assert_eq!(text.subject, "Hi");
+        assert_eq!(text.from_name, "A");
+        assert_eq!(text.to, vec!["me@x.be".to_owned()]);
+        assert_eq!(text.body, "Hello");
+        assert_eq!(parse_message_text(&json!({})).body, "");
     }
 
     #[test]

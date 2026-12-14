@@ -7,6 +7,8 @@ export type Account = { provider: string; id: string; label: string };
 export type Category =
   | "people"
   | "bank"
+  | "insurance"
+  | "health"
   | "bills"
   | "admin"
   | "orders"
@@ -18,8 +20,10 @@ export type Category =
 
 export const CATEGORY_LABELS: Record<Category, string> = {
   people: "Personnes",
-  bank: "Banque & assurances",
-  bills: "Factures & abonnements",
+  bank: "Banque",
+  insurance: "Assurances",
+  health: "Santé & mutuelle",
+  bills: "Factures",
   admin: "Administration",
   orders: "Achats & livraisons",
   travel: "Voyages",
@@ -32,6 +36,9 @@ export const CATEGORY_LABELS: Record<Category, string> = {
 export type Group = {
   address: string;
   name: string | null;
+  addresses: string[];
+  stay_note: string | null;
+  cleanup: number;
   category: Category;
   category_label: string;
   reason: string;
@@ -56,6 +63,7 @@ export type PlanView = {
 
 export type Target =
   | { kind: "keep" }
+  | { kind: "trash" }
   | { kind: "category"; value: Category }
   | { kind: "folder"; value: string };
 
@@ -66,28 +74,104 @@ export type Applied = {
   skipped: number;
   created: string[];
   waiting: number;
+  not_saved: number;
 };
 
-export type Batch = { at: number; moved: number; seqs: number[] };
+export type Batch = { at: number; kind?: string; moved: number; seqs: number[] };
 
 export type Progress = { step: string; done: number; total: number };
+export type BackupProgress = { folder: string; done: number; total: number };
+
+export type FolderOption = { path: string; name: string; total: number };
+
+export type TreeRow = {
+  id: string;
+  name: string;
+  path: string;
+  depth: number;
+  total: number;
+  unread: number;
+  well_known: string | null;
+};
+
+export type MessageRow = {
+  id: string;
+  subject: string;
+  received: string;
+  folder: string;
+  is_read: boolean;
+  flagged: boolean;
+  planned: string | null;
+};
+
+export type MessageText = {
+  subject: string;
+  from: string;
+  from_name: string;
+  to: string[];
+  received: string;
+  body: string;
+};
+
+export type BackupInfo = {
+  account: string;
+  at: number;
+  root: string;
+  saved: number;
+  failed: number;
+  incomplete_folders: number;
+  in_backup: number;
+};
+
+export type BackupState = {
+  settings: { backup_dir: string | null };
+  location: string | null;
+  last: BackupInfo | null;
+};
 
 export const api = {
   accounts: () => invoke<Account[]>("accounts"),
   login: () => invoke<Account>("login"),
   analyse: (account: string) => invoke<PlanView>("analyse", { account }),
   replan: (account: string) => invoke<PlanView>("replan", { account }),
-  apply: (account: string, senders: string[], cleanup: boolean) =>
-    invoke<Applied>("apply", { account, senders, cleanup }),
+  apply: (account: string, senders: string[], trash: string[]) =>
+    invoke<Applied>("apply", { account, senders, trash }),
+  folders: (account: string) => invoke<FolderOption[]>("folders", { account }),
+  messages: (account: string, group: string) => invoke<MessageRow[]>("messages", { account, group }),
+  openMessage: (account: string, id: string) => invoke<MessageText>("open_message", { account, id }),
+  exportReport: (account: string) => invoke<string>("export_report", { account }),
   history: () => invoke<Batch[]>("history"),
   undo: (account: string, at: number) => invoke<Applied>("undo", { account, at }),
   rules: () => invoke<Rule[]>("rules"),
   addRule: (rule: Rule) => invoke<Rule[]>("add_rule", { rule }),
   removeRule: (sender: string) => invoke<Rule[]>("remove_rule", { sender }),
+  mailbox: (account: string) => invoke<TreeRow[]>("mailbox", { account }),
+  backupState: (account: string) => invoke<BackupState>("backup_state", { account }),
+  pickBackupDir: () => invoke<{ backup_dir: string | null } | null>("pick_backup_dir"),
+  backup: (account: string) => invoke<BackupInfo>("backup", { account }),
+  openBackupDir: (account: string) => invoke<void>("open_backup_dir", { account }),
   onProgress: (cb: (p: Progress) => void): Promise<UnlistenFn> =>
     listen<Progress>("progress", (event) => cb(event.payload)),
+  onBackupProgress: (cb: (p: BackupProgress) => void): Promise<UnlistenFn> =>
+    listen<BackupProgress>("backup-progress", (event) => cb(event.payload)),
 };
 
 export function errorText(err: unknown): string {
   return typeof err === "string" ? err : "Une erreur inattendue est survenue.";
+}
+
+const nf = new Intl.NumberFormat("fr-BE");
+export const n = (value: number) => nf.format(value);
+
+export function when(unixSeconds: number): string {
+  return new Date(unixSeconds * 1000).toLocaleString("fr-BE", {
+    dateStyle: "long",
+    timeStyle: "short",
+  });
+}
+
+export function day(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleDateString("fr-BE", { dateStyle: "medium" });
 }

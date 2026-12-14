@@ -13,6 +13,7 @@ use std::fmt;
 pub mod accounts;
 pub mod analysis;
 pub mod auth;
+pub mod backup;
 pub mod cache;
 pub mod delta;
 pub mod folders;

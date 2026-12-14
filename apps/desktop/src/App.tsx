@@ -1,93 +1,180 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   api,
-  CATEGORY_LABELS,
   errorText,
+  n,
   type Account,
   type Applied,
+  type BackupState,
   type Batch,
-  type Category,
+  type FolderOption,
   type Group,
   type PlanView,
   type Progress,
   type Rule,
   type Target,
+  type TreeRow,
 } from "./api";
+import { Bar, Button, Icon, Logo } from "./ui";
+import { Home } from "./screens/Home";
+import { Mailbox } from "./screens/Mailbox";
+import { BackupScreen } from "./screens/Backup";
+import { SortScreen } from "./screens/Sort";
+import { TrashScreen } from "./screens/Trash";
+import { SettingsScreen } from "./screens/Settings";
+import { SenderDrawer } from "./screens/SenderDrawer";
 
-const nf = new Intl.NumberFormat("fr-BE");
-const n = (value: number) => nf.format(value);
+export type Page = "home" | "mailbox" | "backup" | "sort" | "trash" | "settings";
 
-type Screen =
-  | { kind: "start" }
-  | { kind: "working"; title: string }
-  | { kind: "plan" }
-  | { kind: "done"; result: Applied; undone: boolean };
+const NAV: { page: Page; label: string; icon: string }[] = [
+  { page: "home", label: "Accueil", icon: "home" },
+  { page: "mailbox", label: "État de ma boîte", icon: "tree" },
+  { page: "backup", label: "Sauvegarde", icon: "shield" },
+  { page: "sort", label: "À ranger", icon: "sort" },
+  { page: "trash", label: "À jeter", icon: "trash" },
+  { page: "settings", label: "Paramètres", icon: "gear" },
+];
+
+type Busy = { title: string; note?: string };
 
 export default function App() {
   const [accounts, setAccounts] = useState<Account[] | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
-  const [screen, setScreen] = useState<Screen>({ kind: "start" });
+  const [page, setPage] = useState<Page>("home");
+  const [busy, setBusy] = useState<Busy | null>(null);
   const [progress, setProgress] = useState<Progress | null>(null);
-  const [plan, setPlan] = useState<PlanView | null>(null);
-  const [kept, setKept] = useState<Set<string>>(new Set());
-  const [cleanup, setCleanup] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [history, setHistory] = useState<Batch[]>([]);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [plan, setPlan] = useState<PlanView | null>(null);
+  const [tree, setTree] = useState<TreeRow[] | null>(null);
+  const [folders, setFolders] = useState<FolderOption[]>([]);
+  const [backup, setBackup] = useState<BackupState | null>(null);
   const [rules, setRules] = useState<Rule[]>([]);
-  const [panel, setPanel] = useState<"none" | "rules" | "history">("none");
+  const [history, setHistory] = useState<Batch[]>([]);
+  const [sortSel, setSortSel] = useState<Set<string>>(new Set());
+  const [trashSel, setTrashSel] = useState<Set<string>>(new Set());
+  const [lastResult, setLastResult] = useState<{ result: Applied; undone: boolean } | null>(null);
+  const [drawer, setDrawer] = useState<Group | null>(null);
+
+  const refreshBackup = useCallback(async (acc: Account | null) => {
+    if (!acc) return;
+    try {
+      setBackup(await api.backupState(acc.id));
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }, []);
 
   useEffect(() => {
     api
       .accounts()
       .then((list) => {
         setAccounts(list);
-        setAccount(list[0] ?? null);
+        const first = list[0] ?? null;
+        setAccount(first);
+        void refreshBackup(first);
       })
       .catch((e) => setError(errorText(e)));
     api.history().then(setHistory).catch(() => {});
     api.rules().then(setRules).catch(() => {});
-    const off = api.onProgress(setProgress);
+    const offA = api.onProgress(setProgress);
+    const offB = api.onBackupProgress((p) =>
+      setProgress({ step: p.folder ? `Dossier « ${p.folder} »` : "Finalisation", done: p.done, total: p.total }),
+    );
     return () => {
-      off.then((stop) => stop());
+      offA.then((stop) => stop());
+      offB.then((stop) => stop());
     };
-  }, []);
+  }, [refreshBackup]);
 
-  const showPlan = useCallback((view: PlanView, keepSelection?: Set<string>) => {
-    setPlan(view);
-    const movable = view.groups.filter((g) => g.moves > 0).map((g) => g.address);
-    if (keepSelection) {
-      setKept(new Set(movable.filter((a) => keepSelection.has(a) || !keepSelection.size)));
-    } else {
-      setKept(new Set(movable));
-    }
-    setScreen({ kind: "plan" });
-  }, []);
-
-  const connect = async () => {
+  /** Runs a long job behind the progress overlay. */
+  const run = async <T,>(title: string, job: () => Promise<T>, note?: string): Promise<T | null> => {
     setError(null);
-    setScreen({ kind: "working", title: "Connexion dans ton navigateur…" });
+    setNotice(null);
+    setProgress(null);
+    setBusy({ title, note });
     try {
-      const acc = await api.login();
-      const list = await api.accounts();
-      setAccounts(list);
-      setAccount(acc);
-      setScreen({ kind: "start" });
+      return await job();
     } catch (e) {
       setError(errorText(e));
-      setScreen({ kind: "start" });
+      return null;
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const loadFolders = async (acc: Account) => {
+    try {
+      setFolders(await api.folders(acc.id));
+    } catch {
+      /* the menu falls back to categories */
+    }
+  };
+
+  const showPlan = (view: PlanView) => {
+    setPlan(view);
+    // Nothing is ticked for Thierry; only ticks still valid are kept.
+    const movable = new Set(view.groups.filter((g) => g.moves > 0).map((g) => g.address));
+    const trashable = new Set(view.groups.filter((g) => g.cleanup > 0).map((g) => g.address));
+    setSortSel((s) => new Set([...s].filter((a) => movable.has(a))));
+    setTrashSel((s) => new Set([...s].filter((a) => trashable.has(a))));
+  };
+
+  const connect = async () => {
+    const acc = await run("Connexion dans ton navigateur…", () => api.login(), "Termine la connexion dans la page Microsoft qui vient de s'ouvrir.");
+    if (!acc) return;
+    const list = await api.accounts();
+    setAccounts(list);
+    setAccount(acc);
+    void refreshBackup(acc);
+  };
+
+  const loadTree = async () => {
+    if (!account) return;
+    const rows = await run("Lecture de tes dossiers…", () => api.mailbox(account.id));
+    if (rows) {
+      setTree(rows);
+      void loadFolders(account);
+    }
+  };
+
+  const doBackup = async () => {
+    if (!account) return;
+    const info = await run(
+      "Sauvegarde de ta boîte…",
+      () => api.backup(account.id),
+      "Chaque mail est copié sur ton PC. Tu peux fermer TriMail : la prochaine fois, il reprend où il s'est arrêté.",
+    );
+    if (info) {
+      setNotice(
+        info.failed + info.incomplete_folders === 0
+          ? `Sauvegarde terminée : ${n(info.in_backup)} mails à l'abri sur ton PC.`
+          : `Sauvegarde faite : ${n(info.in_backup)} mails à l'abri. ${n(info.failed)} n'ont pas pu être copiés : TriMail n'y touchera pas. Relance la sauvegarde plus tard pour les rattraper.`,
+      );
+      await refreshBackup(account);
+    }
+  };
+
+  const pickDir = async () => {
+    try {
+      const chosen = await api.pickBackupDir();
+      if (chosen) await refreshBackup(account);
+    } catch (e) {
+      setError(errorText(e));
     }
   };
 
   const analyse = async () => {
     if (!account) return;
-    setError(null);
-    setProgress(null);
-    setScreen({ kind: "working", title: "J'analyse ta boîte…" });
-    try {
-      showPlan(await api.analyse(account.id));
-    } catch (e) {
-      setError(errorText(e));
-      setScreen({ kind: "start" });
+    const view = await run(
+      "J'analyse toute ta boîte…",
+      () => api.analyse(account.id),
+      "Je lis chaque dossier et chaque sous-dossier. La première fois, ça peut prendre quelques minutes.",
+    );
+    if (view) {
+      showPlan(view);
+      void loadFolders(account);
+      setPage("sort");
     }
   };
 
@@ -96,7 +183,8 @@ export default function App() {
     setError(null);
     try {
       setRules(await api.addRule({ sender: group.address, target }));
-      showPlan(await api.replan(account.id), kept);
+      showPlan(await api.replan(account.id));
+      setNotice(`C'est noté pour ${group.name ?? group.address} : TriMail s'en souviendra.`);
     } catch (e) {
       setError(errorText(e));
     }
@@ -106,447 +194,222 @@ export default function App() {
     if (!account) return;
     try {
       setRules(await api.removeRule(sender));
-      if (plan) showPlan(await api.replan(account.id), kept);
+      if (plan) showPlan(await api.replan(account.id));
     } catch (e) {
       setError(errorText(e));
     }
   };
 
-  const apply = async () => {
+  const apply = async (kind: "sort" | "trash") => {
     if (!account) return;
-    setError(null);
-    setProgress(null);
-    setScreen({ kind: "working", title: "Je range ta boîte…" });
+    const senders = kind === "sort" ? [...sortSel] : [];
+    const trash = kind === "trash" ? [...trashSel] : [];
+    const result = await run(kind === "sort" ? "Je range ta boîte…" : "Mise en quarantaine…", () =>
+      api.apply(account.id, senders, trash),
+    );
+    if (!result) return;
+    setHistory(await api.history());
+    setLastResult({ result, undone: false });
+    if (kind === "sort") setSortSel(new Set());
+    else setTrashSel(new Set());
     try {
-      const result = await api.apply(account.id, [...kept], cleanup);
-      setHistory(await api.history());
-      setScreen({ kind: "done", result, undone: false });
-    } catch (e) {
-      setError(errorText(e));
-      setScreen({ kind: "plan" });
+      showPlan(await api.replan(account.id));
+    } catch {
+      /* the plan is refreshed at the next analysis */
     }
+    setPage("home");
   };
 
   const undo = async (batch: Batch) => {
     if (!account) return;
-    setError(null);
-    setScreen({ kind: "working", title: "J'annule ce rangement…" });
+    const result = await run("J'annule ce rangement…", () => api.undo(account.id, batch.at));
+    if (!result) return;
+    setHistory(await api.history());
+    setLastResult({ result, undone: true });
+    setPage("home");
+  };
+
+  const exportReport = async () => {
+    if (!account) return;
     try {
-      const result = await api.undo(account.id, batch.at);
-      setHistory(await api.history());
-      setScreen({ kind: "done", result, undone: true });
+      const path = await api.exportReport(account.id);
+      setNotice(`Rapport enregistré : ${path}. Il s'ouvre dans Excel.`);
     } catch (e) {
       setError(errorText(e));
-      setScreen({ kind: "start" });
     }
   };
 
-  return (
-    <div className="flex h-full flex-col">
-      <header className="flex items-center gap-3 border-b border-line bg-window px-6 py-3">
-        <Logo />
-        <span className="text-lg font-bold tracking-tight">
-          Tri<span className="text-accent">Mail</span>
-        </span>
-        <span className="ml-2 text-sm text-ink-2">{account ? account.label : ""}</span>
-        <div className="ml-auto flex gap-2">
-          <HeaderButton active={panel === "rules"} onClick={() => setPanel(panel === "rules" ? "none" : "rules")}>
-            Mes règles ({rules.length})
-          </HeaderButton>
-          <HeaderButton
-            active={panel === "history"}
-            onClick={() => setPanel(panel === "history" ? "none" : "history")}
-          >
-            Historique ({history.length})
-          </HeaderButton>
-        </div>
-      </header>
-
-      {error && (
-        <div role="alert" className="mx-6 mt-4 rounded-xl border border-danger/40 bg-window px-4 py-3 text-sm">
-          <strong className="text-danger">Oups.</strong> {error}
-        </div>
-      )}
-
-      <div className="flex min-h-0 flex-1">
-        <main className="min-w-0 flex-1 overflow-y-auto px-6 py-6">
-          {screen.kind === "start" && (
-            <Start accounts={accounts} account={account} onConnect={connect} onAnalyse={analyse} />
-          )}
-          {screen.kind === "working" && <Working title={screen.title} progress={progress} />}
-          {screen.kind === "plan" && plan && (
-            <PlanScreen
-              plan={plan}
-              kept={kept}
-              setKept={setKept}
-              cleanup={cleanup}
-              setCleanup={setCleanup}
-              onCorrect={correct}
-              onApply={apply}
-              onRestart={analyse}
-            />
-          )}
-          {screen.kind === "done" && (
-            <Done
-              result={screen.result}
-              undone={screen.undone}
-              last={history[history.length - 1]}
-              onUndo={undo}
-              onAgain={analyse}
-            />
-          )}
-        </main>
-        {panel === "rules" && <RulesPanel rules={rules} onRemove={forget} />}
-        {panel === "history" && <HistoryPanel history={history} onUndo={undo} />}
-      </div>
-    </div>
-  );
-}
-
-function Logo() {
-  return (
-    <svg width="28" height="28" viewBox="0 0 48 48" aria-hidden="true">
-      <rect width="48" height="48" rx="11" fill="var(--accent)" />
-      <path d="M11 16h26v18H11z" fill="none" stroke="#fff" strokeWidth="3" strokeLinejoin="round" />
-      <path d="M11 16l13 9 13-9" fill="none" stroke="#fff" strokeWidth="3" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
-function HeaderButton(props: { active: boolean; onClick: () => void; children: React.ReactNode }) {
-  return (
-    <button
-      onClick={props.onClick}
-      className={`min-h-9 rounded-lg px-3 text-sm ${props.active ? "bg-selected text-accent-text" : "text-ink-2 hover:bg-field"}`}
-    >
-      {props.children}
-    </button>
-  );
-}
-
-function Primary(props: { onClick: () => void; children: React.ReactNode; disabled?: boolean }) {
-  return (
-    <button
-      onClick={props.onClick}
-      disabled={props.disabled}
-      className="min-h-11 rounded-xl bg-accent px-5 font-semibold text-white shadow-sm hover:brightness-110 disabled:opacity-40"
-    >
-      {props.children}
-    </button>
-  );
-}
-
-function Start(props: {
-  accounts: Account[] | null;
-  account: Account | null;
-  onConnect: () => void;
-  onAnalyse: () => void;
-}) {
-  if (props.accounts === null) return <p className="text-ink-2">Chargement…</p>;
-  return (
-    <div className="mx-auto max-w-xl pt-16 text-center">
-      <h1 className="text-3xl font-bold tracking-tight">
-        {props.account ? "Prêt à ranger ta boîte ?" : "Bienvenue dans TriMail"}
-      </h1>
-      <p className="mt-3 text-ink-2">
-        {props.account
-          ? "Je lis toute ta boîte, je te propose un rangement complet, et rien ne bouge tant que tu n'as pas dit oui. Tout reste annulable."
-          : "Connecte ta boîte Hotmail. Ton mot de passe reste chez Microsoft : TriMail ne le voit jamais."}
-      </p>
-      <div className="mt-8">
-        {props.account ? (
-          <Primary onClick={props.onAnalyse}>Analyser ma boîte</Primary>
-        ) : (
-          <Primary onClick={props.onConnect}>Connecter ma boîte Hotmail</Primary>
-        )}
-      </div>
-      {props.account && (
-        <button onClick={props.onConnect} className="mt-4 text-sm text-ink-2 underline">
-          Connecter un autre compte Microsoft
-        </button>
-      )}
-    </div>
-  );
-}
-
-function Working({ title, progress }: { title: string; progress: Progress | null }) {
-  const pct = progress && progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : null;
-  return (
-    <div className="mx-auto max-w-xl pt-24 text-center" aria-live="polite">
-      <h2 className="text-2xl font-semibold">{title}</h2>
-      <p className="mt-2 text-sm text-ink-2">{progress?.step ?? "Ça démarre…"}</p>
-      <div className="mt-6 h-2 overflow-hidden rounded-full bg-field">
-        <div
-          className={`h-full rounded-full bg-accent transition-all ${pct === null ? "w-1/3 animate-pulse" : ""}`}
-          style={pct === null ? undefined : { width: `${pct}%` }}
-        />
-      </div>
-      {pct !== null && progress && (
-        <p className="tabular mt-2 text-xs text-ink-2">
-          {n(progress.done)} / {n(progress.total)}
-        </p>
-      )}
-      <p className="mt-6 text-xs text-ink-2">
-        Tu peux fermer TriMail à tout moment : la prochaine fois, il reprendra où il s'est arrêté.
-      </p>
-    </div>
-  );
-}
-
-const CORRECTIONS: { label: string; target: Target }[] = [
-  { label: "Garder dans la boîte de réception", target: { kind: "keep" } },
-  ...(
-    ["bank", "bills", "admin", "orders", "travel", "social", "notifications", "newsletters"] as Category[]
-  ).map((c) => ({ label: CATEGORY_LABELS[c], target: { kind: "category", value: c } as Target })),
-];
-
-function PlanScreen(props: {
-  plan: PlanView;
-  kept: Set<string>;
-  setKept: (s: Set<string>) => void;
-  cleanup: boolean;
-  setCleanup: (v: boolean) => void;
-  onCorrect: (g: Group, t: Target) => void;
-  onApply: () => void;
-  onRestart: () => void;
-}) {
-  const { plan, kept } = props;
-  const [filter, setFilter] = useState<Category | "all">("all");
-  const [query, setQuery] = useState("");
-  const selectedMoves = useMemo(
-    () => plan.groups.filter((g) => kept.has(g.address)).reduce((sum, g) => sum + g.moves, 0),
-    [plan, kept],
-  );
-  const shown = plan.groups.filter(
-    (g) =>
-      (filter === "all" || g.category === filter) &&
-      (query === "" || `${g.address} ${g.name ?? ""}`.toLowerCase().includes(query.toLowerCase())),
-  );
-  const toggle = (address: string) => {
-    const next = new Set(kept);
-    if (next.has(address)) next.delete(address);
-    else next.add(address);
-    props.setKept(next);
+  const hasBackup = Boolean(backup?.last && backup.last.in_backup > 0);
+  const counts: Partial<Record<Page, number>> = {
+    sort: plan?.move_count,
+    trash: plan?.cleanup_count,
   };
 
   return (
-    <div className="mx-auto max-w-5xl pb-28">
-      <section className="rounded-2xl bg-window p-6 shadow-sm ring-1 ring-line">
-        <h1 className="text-2xl font-bold tracking-tight">Mon plan de rangement</h1>
-        <p className="mt-2 text-ink-2">
-          J'ai lu <b className="tabular text-ink">{n(plan.analysed)}</b> mails dans{" "}
-          <b className="tabular text-ink">{n(plan.folders)}</b> dossiers. Je te propose de ranger{" "}
-          <b className="tabular text-ink">{n(plan.move_count)}</b> mails
-          {plan.new_folders.length > 0 && (
-            <>
-              {" "}
-              et de créer {plan.new_folders.length} dossier{plan.new_folders.length > 1 ? "s" : ""} :{" "}
-              <span className="text-ink">{plan.new_folders.join(", ")}</span>
-            </>
-          )}
-          . Les gens à qui tu écris restent dans ta boîte de réception, et les mails marqués d'un
-          drapeau ne bougent pas.
-        </p>
-        <div className="mt-4 flex flex-wrap gap-2">
-          <Chip active={filter === "all"} onClick={() => setFilter("all")}>
-            Tout ({plan.groups.length} expéditeurs)
-          </Chip>
-          {plan.by_category.map((c) => (
-            <Chip key={c.category} active={filter === c.category} onClick={() => setFilter(c.category)}>
-              {c.label} <span className="tabular opacity-70">{n(c.count)}</span>
-            </Chip>
-          ))}
+    <div className="flex h-full">
+      <nav className="flex w-60 shrink-0 flex-col border-r border-line bg-window px-3 py-4">
+        <div className="flex items-center gap-2 px-2">
+          <Logo />
+          <span className="text-lg font-bold tracking-tight">
+            Tri<span className="text-accent">Mail</span>
+          </span>
         </div>
-      </section>
-
-      <div className="mt-6 flex items-center gap-3">
-        <h2 className="text-lg font-semibold">Qui m'écrit</h2>
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Chercher un expéditeur"
-          className="ml-auto min-h-9 w-64 rounded-lg bg-field px-3 text-sm outline-none"
-        />
-      </div>
-
-      <ul className="mt-3 divide-y divide-line overflow-hidden rounded-2xl bg-window ring-1 ring-line">
-        {shown.slice(0, 500).map((g) => (
-          <li key={g.address} className="flex items-center gap-4 px-4 py-3">
-            <input
-              type="checkbox"
-              aria-label={`Ranger les mails de ${g.address}`}
-              className="size-5 accent-[var(--accent)]"
-              checked={kept.has(g.address)}
-              disabled={g.moves === 0}
-              onChange={() => toggle(g.address)}
-            />
-            <div className="min-w-0 flex-1">
-              <div className="truncate font-medium">{g.name ?? g.address}</div>
-              <div className="truncate text-xs text-ink-2">
-                {g.name ? `${g.address} · ` : ""}
-                {g.reason}
-              </div>
-            </div>
-            <div className="tabular w-20 text-right text-sm">
-              {n(g.total)} <span className="text-ink-2">mail{g.total > 1 ? "s" : ""}</span>
-            </div>
-            <div className="w-64 text-sm">
-              {g.destination && g.moves > 0 ? (
-                <span className="inline-block rounded-md bg-mint-soft px-2 py-1 leading-snug text-mint-text">
-                  → {g.destination}
-                  {g.destination_is_new ? " (nouveau)" : ""} · {n(g.moves)}
-                </span>
-              ) : (
-                <span className="text-ink-2">{g.category === "people" ? "Reste dans la réception" : "Ne bouge pas"}</span>
-              )}
-            </div>
-            <select
-              aria-label={`Corriger le classement de ${g.address}`}
-              className="min-h-9 w-40 rounded-lg bg-field px-2 text-sm"
-              value=""
-              onChange={(e) => {
-                const choice = CORRECTIONS[Number(e.target.value)];
-                if (choice) props.onCorrect(g, choice.target);
-              }}
-            >
-              <option value="" disabled>
-                Corriger…
-              </option>
-              {CORRECTIONS.map((c, i) => (
-                <option key={c.label} value={i}>
-                  {c.label}
-                </option>
-              ))}
-            </select>
-          </li>
-        ))}
-        {shown.length === 0 && <li className="px-4 py-6 text-center text-ink-2">Aucun expéditeur ici.</li>}
-      </ul>
-      {shown.length > 500 && (
-        <p className="mt-2 text-center text-xs text-ink-2">
-          Les 500 plus gros expéditeurs sont affichés ; cherche un nom pour voir les autres.
+        {account && (
+          <div className="mx-1 mt-4 flex items-center gap-2 rounded-xl bg-card px-3 py-2">
+            <Icon name="mail" className="size-4 text-ink-2" />
+            <span className="truncate text-sm">{account.label || "Compte Microsoft"}</span>
+          </div>
+        )}
+        <ul className="mt-4 space-y-1">
+          {NAV.map((item) => {
+            const active = page === item.page;
+            const count = counts[item.page];
+            return (
+              <li key={item.page}>
+                <button
+                  onClick={() => setPage(item.page)}
+                  disabled={!account && item.page !== "home" && item.page !== "settings"}
+                  aria-current={active ? "page" : undefined}
+                  className={`flex min-h-10 w-full items-center gap-3 rounded-xl px-3 text-left text-sm transition disabled:opacity-40 ${
+                    active ? "bg-selected font-semibold text-accent-text" : "text-ink hover:bg-field"
+                  }`}
+                >
+                  <Icon name={item.icon} className="size-[18px]" />
+                  <span className="flex-1">{item.label}</span>
+                  {count !== undefined && count > 0 && (
+                    <span className="tabular rounded-full bg-field px-2 text-xs text-ink-2">{n(count)}</span>
+                  )}
+                  {item.page === "backup" && account && (
+                    <span
+                      className={`size-2 rounded-full ${hasBackup ? "bg-mint" : "bg-amber-500"}`}
+                      title={hasBackup ? "Sauvegarde faite" : "Pas encore de sauvegarde"}
+                    />
+                  )}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        <p className="mt-auto px-3 text-xs leading-relaxed text-ink-2">
+          Rien ne bouge sans ton accord. Tout est annulable, et rien n'est jamais supprimé pour de bon.
         </p>
+      </nav>
+
+      <main className="relative min-w-0 flex-1 overflow-y-auto">
+        <div className="mx-auto max-w-6xl px-8 py-7">
+          {error && (
+            <Alert tone="danger" onClose={() => setError(null)}>
+              <strong>Oups.</strong> {error}
+            </Alert>
+          )}
+          {notice && (
+            <Alert tone="mint" onClose={() => setNotice(null)}>
+              {notice}
+            </Alert>
+          )}
+
+          {page === "home" && (
+            <Home
+              accounts={accounts}
+              account={account}
+              backup={backup}
+              plan={plan}
+              lastResult={lastResult}
+              lastBatch={history[history.length - 1]}
+              onConnect={connect}
+              onGo={setPage}
+              onAnalyse={analyse}
+              onUndo={undo}
+            />
+          )}
+          {page === "mailbox" && <Mailbox tree={tree} onLoad={loadTree} />}
+          {page === "backup" && (
+            <BackupScreen
+              backup={backup}
+              onPick={pickDir}
+              onBackup={doBackup}
+              onOpen={() => account && api.openBackupDir(account.id).catch((e) => setError(errorText(e)))}
+            />
+          )}
+          {page === "sort" && (
+            <SortScreen
+              plan={plan}
+              hasBackup={hasBackup}
+              selected={sortSel}
+              setSelected={setSortSel}
+              folders={folders}
+              onAnalyse={analyse}
+              onCorrect={correct}
+              onOpen={setDrawer}
+              onApply={() => apply("sort")}
+              onExport={exportReport}
+              onGoBackup={() => setPage("backup")}
+            />
+          )}
+          {page === "trash" && (
+            <TrashScreen
+              plan={plan}
+              hasBackup={hasBackup}
+              selected={trashSel}
+              setSelected={setTrashSel}
+              onAnalyse={analyse}
+              onOpen={setDrawer}
+              onApply={() => apply("trash")}
+              onGoBackup={() => setPage("backup")}
+            />
+          )}
+          {page === "settings" && (
+            <SettingsScreen
+              accounts={accounts ?? []}
+              account={account}
+              backup={backup}
+              rules={rules}
+              history={history}
+              onConnect={connect}
+              onPick={pickDir}
+              onForget={forget}
+              onUndo={undo}
+            />
+          )}
+        </div>
+      </main>
+
+      {drawer && account && (
+        <SenderDrawer
+          account={account}
+          group={drawer}
+          folders={folders}
+          onCorrect={(t) => {
+            void correct(drawer, t);
+            setDrawer(null);
+          }}
+          onClose={() => setDrawer(null)}
+        />
       )}
 
-      <div className="fixed inset-x-0 bottom-0 border-t border-line bg-window/90 px-6 py-4 backdrop-blur">
-        <div className="mx-auto flex max-w-5xl items-center gap-4">
-          {plan.cleanup_count > 0 && (
-            <label className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
-                className="size-4"
-                checked={props.cleanup}
-                onChange={(e) => props.setCleanup(e.target.checked)}
-              />
-              Mettre aussi à la corbeille {n(plan.cleanup_count)} promos de plus d'un an
-            </label>
-          )}
-          <button onClick={props.onRestart} className="ml-auto text-sm text-ink-2 underline">
-            Relire la boîte
-          </button>
-          <Primary onClick={props.onApply} disabled={selectedMoves === 0 && !props.cleanup}>
-            Ranger {n(selectedMoves + (props.cleanup ? plan.cleanup_count : 0))} mails
-          </Primary>
+      {busy && (
+        <div className="fixed inset-0 z-50 grid place-items-center bg-black/30 backdrop-blur-sm" role="dialog" aria-live="polite">
+          <div className="w-[min(520px,90vw)] rounded-2xl bg-window p-6 shadow-xl ring-1 ring-line">
+            <h2 className="text-lg font-semibold">{busy.title}</h2>
+            {busy.note && <p className="mt-1 text-sm text-ink-2">{busy.note}</p>}
+            <div className="mt-5">
+              <Bar progress={progress} />
+            </div>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }
 
-function Chip(props: { active: boolean; onClick: () => void; children: React.ReactNode }) {
+function Alert({ tone, onClose, children }: { tone: "danger" | "mint"; onClose: () => void; children: React.ReactNode }) {
+  const look = tone === "danger" ? "border-danger/40 text-ink" : "border-mint/40 bg-mint-soft text-ink";
   return (
-    <button
-      onClick={props.onClick}
-      className={`min-h-8 rounded-full px-3 text-sm ${props.active ? "bg-accent text-white" : "bg-field text-ink hover:bg-selected"}`}
-    >
-      {props.children}
-    </button>
-  );
-}
-
-function Done(props: {
-  result: Applied;
-  undone: boolean;
-  last: Batch | undefined;
-  onUndo: (b: Batch) => void;
-  onAgain: () => void;
-}) {
-  const { result } = props;
-  return (
-    <div className="mx-auto max-w-xl pt-20 text-center">
-      <h1 className="text-3xl font-bold tracking-tight">
-        {props.undone ? "Rangement annulé" : "C'est rangé !"}
-      </h1>
-      <p className="mt-3 text-ink-2">
-        <b className="tabular text-ink">{n(result.moved)}</b> mails{" "}
-        {props.undone ? "remis à leur place" : "déplacés dans Outlook"}.
-        {result.created.length > 0 && <> Dossiers créés : {result.created.join(", ")}.</>}
-        {result.skipped > 0 && <> {n(result.skipped)} avaient déjà bougé ailleurs et ont été laissés tels quels.</>}
-        {result.waiting > 0 && (
-          <> {n(result.waiting)} attendent qu'Outlook réponde : ils partiront au prochain rangement.</>
-        )}
-      </p>
-      <div className="mt-8 flex justify-center gap-3">
-        {!props.undone && props.last && (
-          <button
-            onClick={() => props.last && props.onUndo(props.last)}
-            className="min-h-11 rounded-xl bg-field px-5 font-semibold hover:bg-selected"
-          >
-            Annuler ce rangement
-          </button>
-        )}
-        <Primary onClick={props.onAgain}>Analyser à nouveau</Primary>
-      </div>
+    <div role="alert" className={`mb-5 flex items-start gap-3 rounded-xl border bg-window px-4 py-3 text-sm ${look}`}>
+      <div className="flex-1">{children}</div>
+      <Button kind="ghost" small onClick={onClose} title="Fermer">
+        <Icon name="close" className="size-4" />
+      </Button>
     </div>
-  );
-}
-
-function describe(target: Target): string {
-  if (target.kind === "keep") return "Garder dans la réception";
-  if (target.kind === "category") return CATEGORY_LABELS[target.value];
-  return `Dossier « ${target.value} »`;
-}
-
-function RulesPanel({ rules, onRemove }: { rules: Rule[]; onRemove: (sender: string) => void }) {
-  return (
-    <aside className="w-80 shrink-0 overflow-y-auto border-l border-line bg-window p-4">
-      <h2 className="font-semibold">Mes règles</h2>
-      <p className="mt-1 text-xs text-ink-2">
-        Chaque correction devient une règle. Elle passe avant mes suppositions, à chaque analyse.
-      </p>
-      <ul className="mt-3 space-y-2">
-        {rules.map((r) => (
-          <li key={r.sender} className="rounded-lg bg-card p-3 text-sm">
-            <div className="truncate font-medium">{r.sender}</div>
-            <div className="text-xs text-ink-2">{describe(r.target)}</div>
-            <button onClick={() => onRemove(r.sender)} className="mt-1 text-xs text-accent-text underline">
-              Oublier cette règle
-            </button>
-          </li>
-        ))}
-        {rules.length === 0 && <li className="text-sm text-ink-2">Aucune règle pour l'instant.</li>}
-      </ul>
-    </aside>
-  );
-}
-
-function HistoryPanel({ history, onUndo }: { history: Batch[]; onUndo: (b: Batch) => void }) {
-  return (
-    <aside className="w-80 shrink-0 overflow-y-auto border-l border-line bg-window p-4">
-      <h2 className="font-semibold">Historique</h2>
-      <p className="mt-1 text-xs text-ink-2">Chaque rangement peut être annulé, le plus récent d'abord.</p>
-      <ul className="mt-3 space-y-2">
-        {[...history].reverse().map((b) => (
-          <li key={b.at} className="rounded-lg bg-card p-3 text-sm">
-            <div className="font-medium">{new Date(b.at * 1000).toLocaleString("fr-BE")}</div>
-            <div className="tabular text-xs text-ink-2">{n(b.moved)} mails rangés</div>
-            <button onClick={() => onUndo(b)} className="mt-1 text-xs text-accent-text underline">
-              Annuler ce rangement
-            </button>
-          </li>
-        ))}
-        {history.length === 0 && <li className="text-sm text-ink-2">Rien n'a encore été rangé.</li>}
-      </ul>
-    </aside>
   );
 }
