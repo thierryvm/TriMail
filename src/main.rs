@@ -10,6 +10,7 @@ use serde::Deserialize;
 
 use trimail::accounts::{self, Account, AccountList, AccountsError};
 use trimail::auth::{self, AuthError};
+use trimail::secret::Secret;
 use trimail::sqlite_cache::{self, SqliteCache};
 use trimail::store::{KeyringStore, StoreError, TokenStore};
 use trimail::sync::{self, FetchError, GraphSource, SyncError, SyncStats};
@@ -285,7 +286,7 @@ async fn login(
         store,
         list,
         &tokens.account_id,
-        &tokens.refresh_token,
+        tokens.refresh_token.reveal(),
         &label,
     )?;
     println!("Compte « {label} » connecté.");
@@ -314,7 +315,7 @@ fn save_account(
     if let Err(err) = saved {
         // Best effort: the list error is the one worth reporting.
         let _ = match previous {
-            Some(token) => store.save(account_id, &token),
+            Some(token) => store.save(account_id, token.reveal()),
             None => store.delete(account_id),
         };
         return Err(err.into());
@@ -363,7 +364,7 @@ async fn status(
 ) -> Result<(), CliError> {
     let account = select_account(&list.load()?, selector)?;
     let access_token = access_token(client_id, store, &account).await?;
-    let counts = inbox_counts(&access_token).await?;
+    let counts = inbox_counts(access_token.reveal()).await?;
     println!("Compte « {} » : connecté.", account.label);
     println!(
         "Boîte de réception : {} messages, dont {} non lus.",
@@ -378,11 +379,11 @@ async fn access_token(
     client_id: &ClientId,
     store: &impl TokenStore,
     account: &Account,
-) -> Result<String, CliError> {
+) -> Result<Secret, CliError> {
     let refresh_token = store.load(&account.id)?.ok_or(CliError::NotLoggedIn)?;
     let refreshed = auth::refresh(client_id, &refresh_token).await?;
     if let Some(rotated) = &refreshed.refresh_token {
-        store.save(&account.id, rotated)?;
+        store.save(&account.id, rotated.reveal())?;
     }
     Ok(refreshed.access_token)
 }
@@ -397,7 +398,7 @@ struct Renewer<'a, S> {
 }
 
 impl<S: TokenStore> sync::TokenSource for Renewer<'_, S> {
-    async fn fresh_token(&mut self) -> Option<String> {
+    async fn fresh_token(&mut self) -> Option<Secret> {
         access_token(self.client_id, self.store, self.account)
             .await
             .ok()
@@ -615,8 +616,12 @@ mod tests {
             Ok(())
         }
 
-        fn load(&self, account_id: &str) -> Result<Option<String>, StoreError> {
-            Ok(self.0.borrow().get(account_id).cloned())
+        fn load(&self, account_id: &str) -> Result<Option<Secret>, StoreError> {
+            Ok(self
+                .0
+                .borrow()
+                .get(account_id)
+                .map(|t| Secret::from(t.as_str())))
         }
 
         fn delete(&self, account_id: &str) -> Result<(), StoreError> {
@@ -647,7 +652,10 @@ mod tests {
         store.save("a1", "old-rt").unwrap();
         let list = broken_list("relogin");
         assert!(save_account(&store, &list, "a1", "new-rt", "Perso").is_err());
-        assert_eq!(store.load("a1").unwrap().as_deref(), Some("old-rt"));
+        assert_eq!(
+            store.load("a1").unwrap().as_ref().map(Secret::reveal),
+            Some("old-rt")
+        );
     }
 
     #[test]
@@ -663,7 +671,10 @@ mod tests {
         let store = MemoryStore::default();
         let list = AccountList::at(test_dir("ok").join("accounts.json"));
         save_account(&store, &list, "a1", "rt", "Perso").unwrap();
-        assert_eq!(store.load("a1").unwrap().as_deref(), Some("rt"));
+        assert_eq!(
+            store.load("a1").unwrap().as_ref().map(Secret::reveal),
+            Some("rt")
+        );
         assert_eq!(list.load().unwrap(), vec![account("a1", "Perso")]);
     }
 
@@ -696,7 +707,10 @@ mod tests {
             forget_account(&store, &list, &account("a1", "Perso"), Some(&cache_file)),
             Err(CliError::CacheWipe(_))
         ));
-        assert_eq!(store.load("a1").unwrap().as_deref(), Some("rt"));
+        assert_eq!(
+            store.load("a1").unwrap().as_ref().map(Secret::reveal),
+            Some("rt")
+        );
         assert_eq!(list.load().unwrap(), vec![account("a1", "Perso")]);
     }
 
@@ -710,7 +724,10 @@ mod tests {
             forget_account(&store, &list, &account("a1", "Perso"), None),
             Err(CliError::CachePath)
         ));
-        assert_eq!(store.load("a1").unwrap().as_deref(), Some("rt"));
+        assert_eq!(
+            store.load("a1").unwrap().as_ref().map(Secret::reveal),
+            Some("rt")
+        );
         assert_eq!(list.load().unwrap(), vec![account("a1", "Perso")]);
     }
 

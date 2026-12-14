@@ -25,6 +25,7 @@ use thiserror::Error;
 
 use crate::cache::{CacheError, MailCache};
 use crate::delta::{self, Change, DeltaError, GRAPH_ORIGIN, Next};
+use crate::secret::Secret;
 use crate::throttle::{self, Failure, RetryError, RetryPolicy, Sleeper};
 
 /// Well-known folders `trimail sync` accepts, with their French name.
@@ -405,7 +406,7 @@ where
 /// example when a long sync outlives the token's hour.
 pub trait TokenSource {
     /// A new access token, or `None` when none can be had.
-    fn fresh_token(&mut self) -> impl Future<Output = Option<String>>;
+    fn fresh_token(&mut self) -> impl Future<Output = Option<Secret>>;
 }
 
 /// A [`TokenSource`] that never renews: a 401 ends the run.
@@ -413,7 +414,7 @@ pub trait TokenSource {
 pub struct NoRefresh;
 
 impl TokenSource for NoRefresh {
-    fn fresh_token(&mut self) -> impl Future<Output = Option<String>> {
+    fn fresh_token(&mut self) -> impl Future<Output = Option<Secret>> {
         std::future::ready(None)
     }
 }
@@ -421,7 +422,7 @@ impl TokenSource for NoRefresh {
 /// Fetches delta pages from Microsoft Graph with a bearer token.
 pub struct GraphSource<S, T> {
     http: reqwest::Client,
-    access_token: String,
+    access_token: Secret,
     policy: RetryPolicy,
     sleeper: S,
     tokens: T,
@@ -448,7 +449,7 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
     #[must_use]
     pub fn new(
         http: reqwest::Client,
-        access_token: String,
+        access_token: Secret,
         policy: RetryPolicy,
         sleeper: S,
         tokens: T,
@@ -523,7 +524,7 @@ impl<S: Sleeper, T: TokenSource> GraphSource<S, T> {
         let resp = self
             .http
             .get(url)
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.access_token.reveal())
             .header(reqwest::header::ACCEPT, "application/json")
             .header("Prefer", format!("odata.maxpagesize={PAGE_SIZE}"))
             .send()
@@ -809,7 +810,7 @@ mod tests {
         let http = crate::auth::http_client()?;
         let mut source = GraphSource::new(
             http,
-            "token".to_owned(),
+            Secret::from("token"),
             RetryPolicy::default(),
             throttle::TokioSleeper,
             NoRefresh,
@@ -1032,8 +1033,8 @@ mod tests {
     struct Tokens(Vec<String>);
 
     impl TokenSource for Tokens {
-        fn fresh_token(&mut self) -> impl Future<Output = Option<String>> {
-            std::future::ready(self.0.pop())
+        fn fresh_token(&mut self) -> impl Future<Output = Option<Secret>> {
+            std::future::ready(self.0.pop().map(Secret::new))
         }
     }
 
@@ -1088,7 +1089,7 @@ mod tests {
             .build()?;
         Ok(GraphSource::new(
             http,
-            "old".to_owned(),
+            Secret::from("old"),
             RetryPolicy::default(),
             NoSleep,
             tokens,

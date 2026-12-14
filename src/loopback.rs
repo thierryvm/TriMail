@@ -24,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use oauth2::AuthorizationCode;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Largest request read from the browser, in bytes.
 const MAX_REQUEST_LEN: usize = 8 * 1024;
@@ -223,6 +224,8 @@ impl Listener {
         if stream.set_nonblocking(false).is_err() {
             return None;
         }
+        // The request line carries the authorization code: the buffer is
+        // wiped when it goes out of scope, on every path.
         let raw = read_request(&mut stream, conn_deadline)?;
         // The answer must not outlive the connection's own deadline either.
         let write_budget = conn_deadline
@@ -259,19 +262,26 @@ enum Outcome {
     Fail(LoopbackError),
 }
 
+/// Size of one read from the socket.
+const READ_CHUNK: usize = 1024;
+
 /// Reads the request head, up to [`MAX_REQUEST_LEN`] bytes, before
 /// `deadline`. Each read waits only for the time left, so the total time
 /// spent on one connection is bounded however the bytes are spaced.
-fn read_request(stream: &mut TcpStream, deadline: Instant) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0_u8; 1024];
+///
+/// The buffer is sized up front so it never moves (a move would leave an
+/// unwiped copy of the code behind), and both it and the read chunk are
+/// wiped when dropped.
+fn read_request(stream: &mut TcpStream, deadline: Instant) -> Option<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_REQUEST_LEN + READ_CHUNK));
+    let mut chunk = Zeroizing::new([0_u8; READ_CHUNK]);
     loop {
         let remaining = deadline.checked_duration_since(Instant::now())?;
         if remaining.is_zero() {
             return None;
         }
         stream.set_read_timeout(Some(remaining)).ok()?;
-        let n = stream.read(&mut chunk).ok()?;
+        let n = stream.read(chunk.as_mut_slice()).ok()?;
         if n == 0 {
             break;
         }
@@ -369,18 +379,44 @@ fn host_is_allowed<'a>(headers: impl Iterator<Item = &'a str>, port: u16) -> boo
         || host == format!("[::1]:{port}")
 }
 
+/// Decoded query parameters. They include the authorization code and the
+/// state, so every key and value is wiped when the list is dropped.
+struct QueryParams(Vec<(String, String)>);
+
+impl Drop for QueryParams {
+    fn drop(&mut self) {
+        for (key, value) in &mut self.0 {
+            key.zeroize();
+            value.zeroize();
+        }
+    }
+}
+
+impl std::ops::Deref for QueryParams {
+    type Target = [(String, String)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Splits and decodes a query string. Returns `None` when a value is badly
 /// encoded or a parameter appears twice (parameter pollution).
-fn parse_query(query: &str) -> Option<Vec<(String, String)>> {
-    let mut params: Vec<(String, String)> = Vec::new();
+fn parse_query(query: &str) -> Option<QueryParams> {
+    let mut params = QueryParams(Vec::new());
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         let key = percent_decode(k)?;
+        let duplicate = params.iter().any(|(existing, _)| *existing == key);
+        // Pushed before any early return, so the drop wipes them too.
+        params.0.push((key, String::new()));
         let value = percent_decode(v)?;
-        if params.iter().any(|(existing, _)| *existing == key) {
+        if let Some(last) = params.0.last_mut() {
+            last.1 = value;
+        }
+        if duplicate {
             return None;
         }
-        params.push((key, value));
     }
     Some(params)
 }
@@ -408,7 +444,9 @@ fn percent_decode(input: &str) -> Option<String> {
             }
         }
     }
-    String::from_utf8(out).ok()
+    String::from_utf8(out)
+        .map_err(|err| err.into_bytes().zeroize())
+        .ok()
 }
 
 fn hex_value(b: u8) -> Option<u8> {
