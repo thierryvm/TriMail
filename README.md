@@ -18,9 +18,14 @@
   <a href="SECURITY.md">Sécurité et vie privée</a>
 </p>
 
+<p align="center">
+  <a href="docs/video/trimail-presentation.mp4"><img src="docs/video/trimail-presentation.gif" alt="TriMail en action : il analyse la boîte, propose un plan, apprend des corrections et range d'un clic" width="720"></a><br>
+  <sub>▶ <a href="docs/video/trimail-presentation.mp4">Voir la vidéo complète avec le son (46 s)</a> · musique et bruitages originaux</sub>
+</p>
+
 ![L'écran « À ranger » : chaque expéditeur, où TriMail propose de le ranger, et pourquoi](docs/captures/sort.png)
 
-<sub>Toutes les captures utilisent des données inventées.</sub>
+<sub>La vidéo et toutes les captures utilisent des données inventées.</sub>
 
 ---
 
