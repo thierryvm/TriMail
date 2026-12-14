@@ -140,7 +140,7 @@ pub struct Batch {
 }
 
 /// What applying a plan did.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Applied {
     /// Messages Outlook moved.
     pub moved: usize,
@@ -153,6 +153,48 @@ pub struct Applied {
     /// Messages left alone because they are not in the backup yet.
     #[serde(default)]
     pub not_saved: usize,
+}
+
+/// One message in the quarantine screen.
+#[derive(Debug, Clone, Serialize)]
+pub struct QuarantineRow {
+    /// Message id.
+    pub id: String,
+    /// Sender address.
+    pub from: String,
+    /// Sender name.
+    pub from_name: Option<String>,
+    /// Subject line.
+    pub subject: String,
+    /// `receivedDateTime`.
+    pub received: String,
+    /// Folder it was in before the quarantine.
+    pub came_from: String,
+}
+
+/// Id of the quarantine folder, when it exists.
+fn quarantine_id(tree: &[MailFolder]) -> Option<String> {
+    tree.iter()
+        .find(|f| f.parent_id.is_some() && f.well_known.is_none() && f.name == QUARANTINE)
+        .or_else(|| tree.iter().find(|f| f.name == QUARANTINE))
+        .map(|f| f.id.clone())
+}
+
+/// Where each quarantined message came from, from the action queue (the
+/// newest move into the quarantine wins).
+fn origins(
+    cache: &SqliteCache,
+    quarantine: &str,
+) -> Result<std::collections::HashMap<String, String>, ServiceError> {
+    let mut out = std::collections::HashMap::new();
+    for queued in cache.actions()? {
+        if let Action::Move { id, from, to } = queued.action
+            && to == quarantine
+        {
+            out.insert(id, from);
+        }
+    }
+    Ok(out)
 }
 
 /// Thierry's settings.
@@ -395,6 +437,161 @@ impl Service {
             Err(ServiceError::NoBackup) => Ok(None),
             Err(err) => Err(err),
         }
+    }
+
+    /// The mail in the quarantine folder, newest first.
+    ///
+    /// # Errors
+    ///
+    /// When the cache cannot be read.
+    pub fn quarantine(
+        &self,
+        account_id: &str,
+        tree: &[MailFolder],
+    ) -> Result<Vec<QuarantineRow>, ServiceError> {
+        let account = self.account(account_id)?;
+        let cache = Self::cache(&account)?;
+        let Some(folder) = quarantine_id(tree) else {
+            return Ok(Vec::new());
+        };
+        let origins = origins(&cache, &folder)?;
+        let mut rows: Vec<QuarantineRow> = cache
+            .all_messages()?
+            .into_iter()
+            .filter(|m| m.folder_id == folder)
+            .map(|m| QuarantineRow {
+                from: m.from.clone().unwrap_or_default(),
+                from_name: m.from_name.clone(),
+                subject: m.subject.clone().unwrap_or_default(),
+                received: m.received.clone().unwrap_or_default(),
+                came_from: folder_name(origins.get(&m.id).map_or("inbox", String::as_str), tree),
+                id: m.id,
+            })
+            .collect();
+        rows.sort_by(|a, b| b.received.cmp(&a.received));
+        Ok(rows)
+    }
+
+    /// Puts quarantined mail back where it came from (the inbox when
+    /// TriMail does not know). `ids` empty means all of it.
+    ///
+    /// # Errors
+    ///
+    /// When the cache fails or Outlook cannot be reached.
+    pub async fn release(
+        &self,
+        account_id: &str,
+        tree: &[MailFolder],
+        ids: &[String],
+        progress: impl FnMut(Progress),
+    ) -> Result<Applied, ServiceError> {
+        let account = self.account(account_id)?;
+        let cache = Self::cache(&account)?;
+        let Some(folder) = quarantine_id(tree) else {
+            return Ok(Applied::default());
+        };
+        let origins = origins(&cache, &folder)?;
+        let moves: Vec<Action> = cache
+            .all_messages()?
+            .into_iter()
+            .filter(|m| m.folder_id == folder && (ids.is_empty() || ids.contains(&m.id)))
+            .map(|m| Action::Move {
+                to: origins
+                    .get(&m.id)
+                    .cloned()
+                    .unwrap_or_else(|| "inbox".to_owned()),
+                from: folder.clone(),
+                id: m.id,
+            })
+            .collect();
+        drop(cache);
+        self.run_moves(&account, moves, "remettre", progress).await
+    }
+
+    /// Empties the quarantine into Outlook's Deleted Items: Outlook keeps
+    /// them there for a while, so even this can still be undone. Only
+    /// mail that is in the backup is moved. Nothing is deleted for good.
+    ///
+    /// # Errors
+    ///
+    /// Without a backup, or when the cache or Outlook fails.
+    pub async fn empty_quarantine(
+        &self,
+        account_id: &str,
+        tree: &[MailFolder],
+        progress: impl FnMut(Progress),
+    ) -> Result<Applied, ServiceError> {
+        let account = self.account(account_id)?;
+        let root = self.backup_root(&account)?;
+        let saved = backup::saved_ids(&root)?;
+        if saved.is_empty() {
+            return Err(ServiceError::NoBackup);
+        }
+        let cache = Self::cache(&account)?;
+        let Some(folder) = quarantine_id(tree) else {
+            return Ok(Applied::default());
+        };
+        let mut not_saved = 0;
+        let moves: Vec<Action> = cache
+            .all_messages()?
+            .into_iter()
+            .filter(|m| m.folder_id == folder)
+            .filter(|m| {
+                let ok = saved.contains(&m.id);
+                if !ok {
+                    not_saved += 1;
+                }
+                ok
+            })
+            .map(|m| Action::Move {
+                id: m.id,
+                from: folder.clone(),
+                to: "deleteditems".to_owned(),
+            })
+            .collect();
+        drop(cache);
+        let mut applied = self.run_moves(&account, moves, "vider", progress).await?;
+        applied.not_saved = not_saved;
+        Ok(applied)
+    }
+
+    /// Queues `moves`, sends them and records one history entry.
+    async fn run_moves(
+        &self,
+        account: &Account,
+        moves: Vec<Action>,
+        kind: &str,
+        mut progress: impl FnMut(Progress),
+    ) -> Result<Applied, ServiceError> {
+        if moves.is_empty() {
+            return Ok(Applied::default());
+        }
+        let mut cache = Self::cache(account)?;
+        let token = self.access_token(account).await?;
+        let sender = GraphActions::new(auth::http_client()?, token);
+        let mut seqs = Vec::new();
+        for action in moves {
+            seqs.push(queue::enqueue(&mut cache, action)?);
+        }
+        let total = seqs.len();
+        let (moved, skipped, waiting) = self
+            .send_queue(&mut cache, &sender, total, &mut progress)
+            .await?;
+        let mut history = self.history()?;
+        history.push(Batch {
+            at: unix_now(),
+            kind: kind.to_owned(),
+            moved,
+            seqs,
+        });
+        write_json(&self.settings_path(HISTORY_FILE)?, &history)?;
+        Ok(Applied {
+            moved,
+            skipped,
+            created: Vec::new(),
+            waiting,
+            not_saved: 0,
+        })
     }
 
     /// Thierry's settings.
@@ -1084,6 +1281,51 @@ mod tests {
         let back: Vec<Rule> = read_json(&path)?;
         assert_eq!(back, rules);
         let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    fn folder(id: &str, name: &str, parent: Option<&str>, well_known: Option<&str>) -> MailFolder {
+        MailFolder {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            parent_id: parent.map(str::to_owned),
+            well_known: well_known.map(str::to_owned),
+            total: 0,
+            unread: 0,
+        }
+    }
+
+    #[test]
+    fn quarantine_remembers_where_mail_came_from() -> Result<(), ServiceError> {
+        let tree = vec![
+            folder("root", "Racine", None, None),
+            folder("in", "Boîte de réception", Some("root"), Some("inbox")),
+            folder("q", QUARANTINE, Some("root"), None),
+        ];
+        assert_eq!(quarantine_id(&tree).as_deref(), Some("q"));
+        let mut cache = SqliteCache::open_in_memory()?;
+        for (id, from) in [("m1", "in"), ("m2", "promo")] {
+            cache.push_action(Action::Move {
+                id: id.to_owned(),
+                from: from.to_owned(),
+                to: "q".to_owned(),
+            })?;
+        }
+        // Put back, then quarantined again from elsewhere: the newest wins.
+        cache.push_action(Action::Move {
+            id: "m1".to_owned(),
+            from: "q".to_owned(),
+            to: "in".to_owned(),
+        })?;
+        cache.push_action(Action::Move {
+            id: "m1".to_owned(),
+            from: "other".to_owned(),
+            to: "q".to_owned(),
+        })?;
+        let found = origins(&cache, "q")?;
+        assert_eq!(found.get("m1").map(String::as_str), Some("other"));
+        assert_eq!(found.get("m2").map(String::as_str), Some("promo"));
+        assert!(quarantine_id(&tree[..2]).is_none());
         Ok(())
     }
 
