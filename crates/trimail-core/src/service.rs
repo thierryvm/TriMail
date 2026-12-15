@@ -508,9 +508,10 @@ impl Service {
         self.run_moves(&account, moves, "remettre", progress).await
     }
 
-    /// Empties the quarantine into Outlook's Deleted Items: Outlook keeps
-    /// them there for a while, so even this can still be undone. Only
-    /// mail that is in the backup is moved. Nothing is deleted for good.
+    /// Empties the quarantine into Outlook's Deleted Items. TriMail deletes
+    /// nothing itself, but Outlook may empty that folder on its own after a
+    /// while: from then on only the `.eml` copy in the backup is left. Only
+    /// mail that is in the backup is moved.
     ///
     /// # Errors
     ///

@@ -52,7 +52,7 @@ TriMail fait le gros du travail à ta place, comme un assistant qui connaît le 
 | 🧭 **À ranger** | Un plan par expéditeur, regroupé par société (MediaMarkt et ses cinq adresses ne font qu'un). Factures, assurances, santé, administration, achats, newsletters… Rien n'est coché d'office. |
 | ✏️ **Corriger** | Pas d'accord ? Choisis un de tes vrais dossiers, « Ne pas toucher », « À jeter » ou un nouveau dossier. TriMail retient ta correction pour toutes les analyses suivantes. |
 | 👀 **Voir avant de décider** | Un clic sur un expéditeur montre ses mails, et un clic sur un mail l'ouvre (en texte simple, sans image espionne). |
-| 🗑️ **À jeter** | Les vieilles promos partent dans un dossier « TriMail – Quarantaine » que toi seul vides. Rien n'est jamais supprimé pour de bon. |
+| 🗑️ **À jeter** | Les vieilles promos partent dans un dossier « TriMail – Quarantaine » que toi seul vides. TriMail ne supprime rien lui-même. |
 | ↩️ **Tout s'annule** | Chaque rangement est gardé dans l'historique et peut être défait. |
 | 📊 **Rapport** | Exporte toute l'analyse en un fichier qui s'ouvre dans Excel. |
 | 🔄 **Mises à jour** | TriMail te prévient quand une nouvelle version existe et s'installe d'un clic. Chaque version est signée : une fausse mise à jour est refusée. |
@@ -97,7 +97,7 @@ En bref : **tes mails ne vont nulle part ailleurs que chez Microsoft et sur ton 
 - Aucun serveur TriMail, aucun compte TriMail, aucune statistique, aucune publicité.
 - Les jetons de connexion sont dans le coffre-fort de Windows (Gestionnaire d'identification),
   jamais dans un fichier.
-- Rien n'est supprimé pour de bon ; tout déplacement s'annule.
+- TriMail ne supprime rien lui-même ; tout déplacement s'annule. Une fois la quarantaine vidée, les mails sont dans les Éléments supprimés d'Outlook, qu'Outlook peut effacer au bout d'un temps : la copie `.eml` de la sauvegarde reste alors sur ton PC.
 - Le code est ouvert : chacun peut vérifier ce qu'il fait.
 
 Tous les détails, et comment signaler une faille : [SECURITY.md](SECURITY.md).
