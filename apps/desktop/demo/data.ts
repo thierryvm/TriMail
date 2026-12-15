@@ -33,7 +33,7 @@ function group(s: Seed, fromRule = false): Group {
 
 const LABELS: Record<Category, string> = {
   people: "Personnes", bank: "Banque", insurance: "Assurances", health: "Santé & mutuelle", bills: "Factures",
-  admin: "Administration", orders: "Achats & livraisons", travel: "Voyages", social: "Réseaux sociaux",
+  admin: "Administration", orders: "Achats & livraisons", travel: "Voyages", social: "Réseaux sociaux", games: "Jeux & loisirs",
   notifications: "Notifications", newsletters: "Newsletters & promos", unsorted: "Non classé",
 };
 

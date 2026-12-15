@@ -14,6 +14,7 @@ export type Category =
   | "orders"
   | "travel"
   | "social"
+  | "games"
   | "notifications"
   | "newsletters"
   | "unsorted";
@@ -28,6 +29,7 @@ export const CATEGORY_LABELS: Record<Category, string> = {
   orders: "Achats & livraisons",
   travel: "Voyages",
   social: "Réseaux sociaux",
+  games: "Jeux & loisirs",
   notifications: "Notifications",
   newsletters: "Newsletters & promos",
   unsorted: "Non classé",
