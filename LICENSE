@@ -1,12 +1,117 @@
+TriMail — Licence propriétaire / Proprietary License
+
 Copyright (c) 2026 Thierry Vm. Tous droits réservés. All rights reserved.
 
-Aucune licence n'est accordée. Sans autorisation écrite préalable de l'auteur, il
-est interdit de copier, modifier, distribuer, publier, sous-licencier, vendre ou
-exploiter, en tout ou en partie, le contenu de ce dépôt.
+=====================================================================
+FRANÇAIS (version de référence)
+=====================================================================
 
-No license is granted. Without the author's prior written permission, you may not
-copy, modify, distribute, publish, sublicense, sell or otherwise exploit, in whole
-or in part, the contents of this repository.
+1. Propriété
+   Le code source, les binaires, la documentation, les maquettes, le nom
+   « TriMail » et le logo TriMail (ensemble, « le Logiciel ») sont la
+   propriété exclusive de Thierry Vm (« l'Auteur »). Le fait que le dépôt
+   soit consultable publiquement ne constitue ni une licence ni une
+   renonciation à un quelconque droit.
 
-Microsoft, Outlook, Hotmail and Microsoft Graph are trademarks of Microsoft
-Corporation. This project is independent and not affiliated with Microsoft.
+2. Ce qui est permis
+   a) Installer et utiliser gratuitement, à titre personnel, l'appli
+      TriMail téléchargée depuis la source officielle
+      (https://github.com/thierryvm/TriMail/releases) ou installée par la
+      mise à jour intégrée.
+   b) Consulter le code source sur GitHub, pour le lire ou vérifier la
+      sécurité de l'appli, et signaler une faille selon SECURITY.md.
+   c) Les actions que les conditions de GitHub autorisent sur un dépôt
+      public (afficher, créer une bifurcation « fork » sur GitHub). Une
+      bifurcation ne donne aucun autre droit que ceux de ce point 2.
+
+3. Ce qui est interdit sans autorisation écrite préalable de l'Auteur
+   a) Copier, reproduire, modifier, traduire ou adapter tout ou partie du
+      Logiciel, ou en créer une œuvre dérivée.
+   b) Distribuer, publier, louer, prêter, sous-licencier, vendre ou mettre
+      à disposition le Logiciel ou une version modifiée, y compris comme
+      service en ligne.
+   c) Utiliser le Logiciel dans un cadre commercial ou professionnel.
+   d) Utiliser le nom « TriMail », le logo ou une présentation qui prête à
+      confusion pour un autre produit, ou présenter une copie comme
+      officielle.
+   e) Retirer ou modifier une mention de droits d'auteur ou de licence.
+   f) Utiliser le code source pour entraîner ou affiner un modèle
+      d'intelligence artificielle.
+
+4. Composants tiers
+   Le Logiciel inclut des bibliothèques libres de tiers, régies par leurs
+   propres licences (MIT, Apache-2.0, MPL-2.0, etc.), listées dans
+   THIRD-PARTY-NOTICES.md. Rien dans la présente licence ne limite les
+   droits que ces licences vous accordent sur ces bibliothèques.
+
+5. Absence de garantie
+   Le Logiciel est fourni « tel quel », sans garantie d'aucune sorte.
+   Dans les limites permises par la loi, l'Auteur ne peut être tenu
+   responsable d'aucun dommage, perte de données ou de messages compris,
+   lié à l'utilisation du Logiciel. Faites une sauvegarde de votre boîte.
+
+6. Fin des droits
+   Tout manquement à cette licence met fin immédiatement au droit
+   d'utiliser le Logiciel.
+
+7. Droit applicable
+   La présente licence est régie par le droit belge.
+
+Pour toute demande d'autorisation : ouvrir une « issue » sur
+https://github.com/thierryvm/TriMail.
+
+=====================================================================
+ENGLISH (translation; the French version prevails)
+=====================================================================
+
+1. Ownership
+   The source code, binaries, documentation, designs, the "TriMail" name
+   and the TriMail logo (together, "the Software") are the exclusive
+   property of Thierry Vm ("the Author"). The repository being publicly
+   viewable is neither a license nor a waiver of any right.
+
+2. What you may do
+   a) Install and use, free of charge and for personal purposes, the
+      TriMail app downloaded from the official source
+      (https://github.com/thierryvm/TriMail/releases) or installed by its
+      built-in updater.
+   b) View the source code on GitHub to read it or audit the app's
+      security, and report vulnerabilities as described in SECURITY.md.
+   c) Perform the actions GitHub's Terms of Service allow on a public
+      repository (viewing, forking on GitHub). A fork grants no rights
+      beyond those in this section 2.
+
+3. What you may not do without the Author's prior written permission
+   a) Copy, reproduce, modify, translate or adapt the Software in whole or
+      in part, or create derivative works.
+   b) Distribute, publish, rent, lend, sublicense, sell or make available
+      the Software or a modified version, including as an online service.
+   c) Use the Software for commercial or professional purposes.
+   d) Use the "TriMail" name, the logo or a confusingly similar look for
+      another product, or present a copy as official.
+   e) Remove or alter any copyright or license notice.
+   f) Use the source code to train or fine-tune an artificial
+      intelligence model.
+
+4. Third-party components
+   The Software includes third-party open-source libraries governed by
+   their own licenses (MIT, Apache-2.0, MPL-2.0, etc.), listed in
+   THIRD-PARTY-NOTICES.md. Nothing in this license limits the rights
+   those licenses grant you over those libraries.
+
+5. No warranty
+   The Software is provided "as is", without warranty of any kind. To the
+   extent permitted by law, the Author is not liable for any damage,
+   including loss of data or messages, arising from its use. Back up your
+   mailbox.
+
+6. Termination
+   Any breach of this license immediately terminates your right to use
+   the Software.
+
+7. Governing law
+   This license is governed by Belgian law.
+
+Microsoft, Outlook, Hotmail and Microsoft Graph are trademarks of
+Microsoft Corporation. Gmail is a trademark of Google LLC. TriMail is an
+independent project, not affiliated with Microsoft or Google.

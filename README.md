@@ -155,4 +155,13 @@ Chaque choix d'architecture a son ADR dans [`docs/adr/`](docs/adr/).
 
 ## Licence
 
-Voir [LICENSE](LICENSE).
+TriMail est un logiciel propriétaire : © 2026 Thierry Vm, tous droits réservés.
+
+- Vous pouvez installer et utiliser gratuitement, à titre personnel, l'appli officielle des
+  [releases](https://github.com/thierryvm/TriMail/releases), et lire le code pour vérifier sa
+  sécurité.
+- Sans accord écrit de l'auteur, il est interdit de copier, modifier, redistribuer ou vendre le
+  code, d'en faire un usage commercial, ou de reprendre le nom et le logo TriMail.
+
+Texte complet : [LICENSE](LICENSE). Bibliothèques tierces et leurs licences :
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
