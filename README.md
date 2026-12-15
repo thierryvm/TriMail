@@ -51,7 +51,7 @@ TriMail fait le gros du travail à ta place, comme un assistant qui connaît le 
 | 🗂️ **État de ma boîte** | Tout l'arbre de tes dossiers, avec le nombre de mails et de non-lus de chacun. |
 | 🧭 **À ranger** | Un plan par expéditeur, regroupé par société (MediaMarkt et ses cinq adresses ne font qu'un). Factures, assurances, santé, administration, achats, newsletters… Rien n'est coché d'office. |
 | ✏️ **Corriger** | Pas d'accord ? Choisis un de tes vrais dossiers, « Ne pas toucher », « À jeter » ou un nouveau dossier. TriMail retient ta correction pour toutes les analyses suivantes. |
-| 👀 **Voir avant de décider** | Un clic sur un expéditeur montre ses mails, et un clic sur un mail l'ouvre (en texte simple, sans image espionne). |
+| 👀 **Lire avant de décider** | Un clic sur un expéditeur montre ses mails ; le bouton **Lire** ouvre chaque mail dans TriMail, avec sa mise en page, l'adresse complète de l'expéditeur et ses pièces jointes. Aussi dans la Quarantaine. **Ouvrir dans Outlook** l'affiche dans ton navigateur. |
 | 🗑️ **À jeter** | Les vieilles promos partent dans un dossier « TriMail – Quarantaine » que toi seul vides. TriMail ne supprime rien lui-même. |
 | ↩️ **Tout s'annule** | Chaque rangement est gardé dans l'historique et peut être défait. |
 | 📊 **Rapport** | Exporte toute l'analyse en un fichier qui s'ouvre dans Excel. |
@@ -70,7 +70,23 @@ TriMail fait le gros du travail à ta place, comme un assistant qui connaît le 
     <td><img src="docs/captures/backup.png" alt="La sauvegarde"></td>
     <td><img src="docs/captures/trash.png" alt="À jeter : la quarantaine"></td>
   </tr>
+  <tr>
+    <td colspan="2"><img src="docs/captures/reader.png" alt="Un mail ouvert dans TriMail : mise en page gardée, images distantes bloquées, bouton Ouvrir dans Outlook"></td>
+  </tr>
 </table>
+
+## Nouveautés
+
+**0.6.0 — Lire chaque mail, et un plan plus juste**
+- Bouton **Lire** sur chaque mail, dans le volet d'un expéditeur (À ranger, À jeter) et dans la Quarantaine, avec mail précédent / suivant aux flèches du clavier.
+- Le mail garde sa mise en page, mais rien n'est chargé depuis internet : pas de pixel espion, liens désactivés, aucun script ([ADR 0015](docs/adr/0015-lecture-des-mails-dans-l-appli.md)). **Ouvrir dans Outlook** pour cliquer un lien ou télécharger une pièce jointe ; **Texte seul** pour la version brute.
+- Une catégorie va dans le bon dossier, et non plus dans le dossier d'une marque qui contient le même mot.
+- Nouvelles catégories : Jeux & loisirs, fournisseurs d'énergie et d'eau, attestations fiscales ; l'école, la famille et la sécurité retrouvent leurs dossiers.
+- Les vieilles publicités de n'importe quel magasin sont proposées dans « À jeter ».
+- Le rapport Excel compte tous les déplacements, y compris ceux des expéditeurs regroupés par société.
+
+**0.5.0**
+- Un plan moins pressé de deviner l'expéditeur, et les vieilles promos que tu as rangées toi-même restent à leur place.
 
 ## Comment ça marche
 
@@ -95,6 +111,7 @@ supprimant.
 En bref : **tes mails ne vont nulle part ailleurs que chez Microsoft et sur ton PC.**
 
 - Aucun serveur TriMail, aucun compte TriMail, aucune statistique, aucune publicité.
+- Lire un mail dans TriMail ne charge rien depuis internet (images distantes bloquées, liens désactivés, aucun script) et ne le marque pas comme lu.
 - Les jetons de connexion sont dans le coffre-fort de Windows (Gestionnaire d'identification),
   jamais dans un fichier.
 - TriMail ne supprime rien lui-même ; tout déplacement s'annule. Une fois la quarantaine vidée, les mails sont dans les Éléments supprimés d'Outlook, qu'Outlook peut effacer au bout d'un temps : la copie `.eml` de la sauvegarde reste alors sur ton PC.
@@ -107,6 +124,7 @@ Tous les détails, et comment signaler une faille : [SECURITY.md](SECURITY.md).
 - ✅ Analyse et plan de rangement, corrections qui deviennent des règles
 - ✅ Sauvegarde complète, quarantaine, annulation
 - ✅ Mises à jour signées dans l'appli
+- ✅ Lire chaque mail dans l'appli, sans danger
 - ⏳ Restaurer depuis une sauvegarde
 - ⏳ Gmail et autres boîtes (IMAP)
 - ⏳ Tri continu des nouveaux mails
