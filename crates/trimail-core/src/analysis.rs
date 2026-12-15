@@ -8,11 +8,13 @@
 //! and applies (ADR 0012, ADR 0013).
 //!
 //! Safety rules, hard-coded on purpose:
-//! - people Thierry writes to stay where they are, and so does his own mail;
+//! - people Thierry writes to stay where they are, and so does his own mail,
+//!   except school mail and relatives, and only into a folder he made for
+//!   them ("Scolarité & école", "Famille");
 //! - flagged mail never moves;
 //! - only the inbox and the archive are tidied: mail he already filed stays;
 //! - the plan never deletes: the "À jeter" step only *offers* old promotions
-//!   (or senders he marked "À jeter") for Deleted Items.
+//!   (or senders he marked "À jeter", or old bounce notices) for the quarantine.
 //!
 //! Thierry's corrections become [`Rule`]s, which win over every guess.
 
@@ -867,6 +869,183 @@ fn folder_named_after(
         .map(|(f, path)| (f.id.clone(), path.clone()))
 }
 
+/// A subject that clearly belongs to one theme, and the words of the
+/// folder that holds that theme (accents removed).
+struct Topic {
+    subject_words: &'static [&'static str],
+    folder_words: &'static [&'static str],
+    /// Whether mail from people Thierry writes to may follow the topic.
+    people_too: bool,
+}
+
+/// School: teachers write to parents, and those mail belong with the
+/// school, not loose in the inbox. Security: codes and sign-in alerts.
+const TOPICS: [Topic; 2] = [
+    Topic {
+        subject_words: &[
+            "devoir",
+            "bulletin",
+            "cours ",
+            "cours de",
+            "math",
+            "physique",
+            "chimie",
+            "anglais",
+            "francais",
+            "geographie",
+            "histoire",
+            "biologie",
+            "cours bio",
+            "exercice",
+            "correctif",
+            "confinement",
+            "apprentissages",
+            "reunion pedagogique",
+            "choix de cours",
+            "annee scolaire",
+            "ecole",
+            "eleve",
+            "classe",
+            "professeur",
+            "athenee",
+            "lecture",
+            "rentree",
+            "parents",
+            "periode",
+            "examen",
+            "horaire",
+            "enseignement",
+            "remediation",
+            "deliberation",
+            "absence",
+            "choix d'option",
+            "philosophique",
+            "pms",
+        ],
+        folder_words: &["scolarite", "ecole", "school", "scolaire"],
+        people_too: true,
+    },
+    Topic {
+        subject_words: &[
+            "code de verification",
+            "verification code",
+            "mot de passe",
+            "password",
+            "alerte de securite",
+            "security alert",
+            "securite",
+            "security",
+            "connexion",
+            "sign-in",
+            "sign in",
+            "new login",
+            "connected to your",
+            "connectee",
+            "connectees",
+            "authentification",
+            "passkey",
+            "ssh",
+            "access token",
+        ],
+        folder_words: &["securite", "security"],
+        people_too: false,
+    },
+];
+
+/// One of Thierry's own folders for the theme most of the subjects share,
+/// with its full path. Never creates a folder: only an existing one counts.
+fn topic_folder(
+    subjects: &[&str],
+    people: bool,
+    folders: &[MailFolder],
+    paths: &HashMap<String, (String, bool)>,
+) -> Option<(String, String)> {
+    if subjects.is_empty() {
+        return None;
+    }
+    let folded: Vec<String> = subjects.iter().map(|s| fold(s)).collect();
+    TOPICS
+        .iter()
+        .filter(|t| !people || t.people_too)
+        .find_map(|topic| {
+            let hits = folded
+                .iter()
+                .filter(|s| topic.subject_words.iter().any(|w| s.contains(w)))
+                .count();
+            if hits * 2 <= folded.len() {
+                return None;
+            }
+            folder_with_words(topic.folder_words, folders, paths)
+        })
+}
+
+/// Whether a security topic: such mail goes to his security folder even
+/// when a few of the sender's messages sit in another one.
+fn is_security_folder(path: &str) -> bool {
+    words(path.rsplit(" / ").next().unwrap_or(path))
+        .iter()
+        .any(|w| w == "securite" || w == "security")
+}
+
+/// The biggest of Thierry's folders whose name holds one of `wanted`
+/// (accents removed), with its full path.
+fn folder_with_words(
+    wanted: &[&str],
+    folders: &[MailFolder],
+    paths: &HashMap<String, (String, bool)>,
+) -> Option<(String, String)> {
+    folders
+        .iter()
+        .filter(|f| f.well_known.is_none())
+        .filter(|f| words(&f.name).iter().any(|w| wanted.contains(&w.as_str())))
+        .filter_map(|f| {
+            let (path, catch_all) = paths.get(&f.id)?;
+            (!catch_all).then_some((f, path))
+        })
+        .max_by(|a, b| a.0.total.cmp(&b.0.total).then_with(|| b.1.cmp(a.1)))
+        .map(|(f, path)| (f.id.clone(), path.clone()))
+}
+
+/// Thierry's family name, from the name on the mail he sent (`Thierry
+/// Vanmeeteren` → `vanmeeteren`), when it is long enough to be telling.
+fn family_name(sent: &[&MessageMeta]) -> Option<String> {
+    let mut tally: HashMap<String, usize> = HashMap::new();
+    for m in sent {
+        if let Some(last) = m.from_name.as_deref().and_then(|n| words(n).pop()) {
+            *tally.entry(last).or_default() += 1;
+        }
+    }
+    tally
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(name, _)| name)
+        .filter(|name| name.chars().count() >= MIN_NAME_LEN)
+}
+
+/// Whether the mail comes from a relative: same family name in the
+/// address or the display name.
+fn from_family(mail: &[&MessageMeta], family: Option<&str>, me: &HashSet<String>) -> bool {
+    let Some(family) = family else {
+        return false;
+    };
+    mail.iter().any(|m| {
+        let from = m.from.as_deref().unwrap_or_default().to_lowercase();
+        !me.contains(&from)
+            && (fold(&from).contains(family)
+                || m.from_name
+                    .as_deref()
+                    .is_some_and(|n| fold(n).contains(family)))
+    })
+}
+
+/// A delivery failure notice ("mailer-daemon", "postmaster").
+fn is_bounce(addresses: &[String]) -> bool {
+    addresses.iter().any(|a| {
+        let local = local_of(a);
+        local.starts_with("mailer-daemon") || local.starts_with("postmaster")
+    })
+}
+
 /// Days since the Unix epoch of an ISO 8601 date (`2026-12-14...`).
 #[must_use]
 pub fn day_number(iso: &str) -> Option<i64> {
@@ -1167,6 +1346,7 @@ pub fn analyse(
         .iter()
         .filter_map(|m| m.from.as_ref().map(|f| f.to_lowercase()))
         .collect();
+    let family = family_name(&sent);
     let people: HashSet<String> = sent
         .iter()
         .flat_map(|m| m.to.iter().map(|a| a.to_lowercase()))
@@ -1291,6 +1471,39 @@ pub fn analyse(
         } else {
             folder_named_after(&key, folders, &paths)
         };
+        // A theme of his own folders (school, security) beats a category,
+        // and school mail from people he writes to goes there too.
+        let mut topic = if decision.from_rule || named.is_some() {
+            None
+        } else {
+            topic_folder(
+                &subjects,
+                decision.category == Category::People,
+                folders,
+                &paths,
+            )
+        };
+        // What he filed himself wins, except for security alerts: a few
+        // purchases filed by hand do not make the account alerts purchases.
+        if learned.is_some() && !topic.as_ref().is_some_and(|(_, p)| is_security_folder(p)) {
+            topic = None;
+        }
+        if topic.is_some() {
+            learned = None;
+        }
+        // Then relatives, who share his family name, go to his family folder.
+        if topic.is_none()
+            && !decision.from_rule
+            && learned.is_none()
+            && named.is_none()
+            && from_family(&mail, family.as_deref(), &me)
+        {
+            topic = folder_with_words(&["famille", "family"], folders, &paths);
+        }
+        if let Some((_, path)) = topic {
+            decision.reason = format!("le sujet de ces mails va dans « {path} »");
+            decision.folder = Some((path, None));
+        }
         let destination = match (learned, named) {
             (Some((id, path, n)), _) => {
                 decision.reason = format!("tu en as déjà rangé {n} dans « {path} »");
@@ -1350,9 +1563,18 @@ pub fn analyse(
         // is offered too, unless the sender matters (bank, insurer, State…).
         let stray_promos =
             !decision.from_rule && STRAY_PROMO_CATEGORIES.contains(&decision.category);
-        if decision.trash_all || promos || stray_promos {
+        // Old delivery failure notices are noise too.
+        let bounces = !decision.from_rule && is_bounce(&addresses);
+        if decision.trash_all || promos || stray_promos || bounces {
             for m in &mail {
-                if !(decision.trash_all || promos) && !is_promo_subject(m.subject.as_deref()) {
+                // A bounce is judged on its own sender, never on its group's.
+                let bounce = m
+                    .from
+                    .as_ref()
+                    .is_some_and(|f| is_bounce(std::slice::from_ref(f)));
+                if !(decision.trash_all || promos || bounce)
+                    && !(stray_promos && is_promo_subject(m.subject.as_deref()))
+                {
                     continue;
                 }
                 let old = m
@@ -1813,6 +2035,149 @@ mod tests {
             .flat_map(|g| g.cleanup.iter().map(|p| p.id.as_str()))
             .collect();
         // Only the old advert: not the order, not the recent sale.
+        assert_eq!(trash, vec!["1"]);
+    }
+
+    fn sent_by_me(to: &[&str]) -> MessageMeta {
+        let mut m = mail("s1", "sentitems", "moi@exemple.be", "Re", "2026-12-01");
+        m.from_name = Some("Jean Exemplaire".to_owned());
+        m.to = to.iter().map(|a| (*a).to_owned()).collect();
+        m
+    }
+
+    fn home_folders() -> Vec<MailFolder> {
+        let mut f = thierry_folders();
+        f.push(folder("F08s", "Sécurité & comptes", None));
+        f.push(folder("F11e", "Scolarité & école", None));
+        f.push(folder("F11f", "Famille & correspondance", None));
+        f.push(folder("F06m", "Boutique Exemple", None));
+        f
+    }
+
+    #[test]
+    fn school_mail_goes_to_the_school_folder_even_from_people() {
+        let messages = vec![
+            sent_by_me(&["prof@ecole-exemple.be"]),
+            mail(
+                "1",
+                "inbox",
+                "prof@ecole-exemple.be",
+                "Devoir de math",
+                "2026-11-01",
+            ),
+            mail(
+                "2",
+                "inbox",
+                "prof@ecole-exemple.be",
+                "Bulletin du 2e trimestre",
+                "2026-11-02",
+            ),
+            mail(
+                "3",
+                "inbox",
+                "prof@ecole-exemple.be",
+                "Bonjour",
+                "2026-11-03",
+            ),
+        ];
+        let plan = analyse(&messages, &home_folders(), &[], TODAY);
+        assert_eq!(
+            dest(&plan, "prof@ecole-exemple.be").as_deref(),
+            Some("Scolarité & école")
+        );
+    }
+
+    #[test]
+    fn relatives_go_to_the_family_folder() {
+        let messages = vec![
+            sent_by_me(&["cousine@exemple.be"]),
+            mail(
+                "1",
+                "inbox",
+                "lea.exemplaire@zorglub.be",
+                "Photos",
+                "2026-11-01",
+            ),
+        ];
+        let mut m = messages;
+        m[1].from_name = Some("Léa Exemplaire".to_owned());
+        let plan = analyse(&m, &home_folders(), &[], TODAY);
+        assert_eq!(
+            dest(&plan, "@zorglub.be").as_deref(),
+            Some("Famille & correspondance")
+        );
+    }
+
+    #[test]
+    fn security_alerts_leave_a_shop_folder_filed_by_hand() {
+        let messages = vec![
+            mail(
+                "1",
+                "F06m",
+                "achat@boutique-exemple.be",
+                "Votre achat",
+                "2026-10-01",
+            ),
+            mail(
+                "2",
+                "F06m",
+                "achat@boutique-exemple.be",
+                "Votre achat",
+                "2026-10-02",
+            ),
+            mail(
+                "3",
+                "inbox",
+                "alerte@boutique-exemple.be",
+                "Alerte de sécurité",
+                "2026-11-01",
+            ),
+            mail(
+                "4",
+                "inbox",
+                "alerte@boutique-exemple.be",
+                "Nouvelle connexion",
+                "2026-11-02",
+            ),
+            mail(
+                "5",
+                "inbox",
+                "alerte@boutique-exemple.be",
+                "Mot de passe modifié",
+                "2026-11-03",
+            ),
+        ];
+        let plan = analyse(&messages, &home_folders(), &[], TODAY);
+        assert_eq!(
+            dest(&plan, "@boutique-exemple.be").as_deref(),
+            Some("Sécurité & comptes")
+        );
+    }
+
+    #[test]
+    fn a_bounce_never_drags_its_group_to_the_bin() {
+        let messages = vec![
+            mail(
+                "1",
+                "inbox",
+                "postmaster@service-exemple.be",
+                "Undeliverable",
+                "2022-01-01",
+            ),
+            mail(
+                "2",
+                "inbox",
+                "compte@service-exemple.be",
+                "Votre contrat",
+                "2022-01-02",
+            ),
+        ];
+        let plan = analyse(&messages, &home_folders(), &[], TODAY);
+        let trash: Vec<&str> = plan
+            .groups
+            .iter()
+            .flat_map(|g| g.cleanup.iter().map(|p| p.id.as_str()))
+            .collect();
         assert_eq!(trash, vec!["1"]);
     }
 
