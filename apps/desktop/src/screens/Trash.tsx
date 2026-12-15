@@ -45,8 +45,9 @@ export function TrashScreen(props: Props) {
         subtitle={
           <>
             Les promos de plus d'un an, et les expéditeurs que tu as marqués « À jeter ». Ils partent dans le dossier{" "}
-            <b className="text-ink">« TriMail – Quarantaine »</b>, que toi seul vides : rien n'est supprimé pour de bon, et chaque mise en
-            quarantaine s'annule. Les mails avec un drapeau ne sont jamais proposés.
+            <b className="text-ink">« TriMail – Quarantaine »</b>, que toi seul vides : TriMail n'y supprime rien, et chaque mise en
+            quarantaine s'annule. Si tu vides la quarantaine, Outlook peut ensuite effacer ses Éléments supprimés ; la copie de ta
+            sauvegarde reste sur ton PC. Les mails avec un drapeau ne sont jamais proposés.
           </>
         }
       />
