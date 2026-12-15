@@ -764,6 +764,47 @@ fn learned_folder<'a>(
     })?
 }
 
+/// Whether one of the addresses belongs to an organisation of
+/// [`Category::domains`], the surest guess TriMail makes.
+fn recognised(addresses: &[String]) -> bool {
+    addresses.iter().any(|address| {
+        let domain = domain_of(address);
+        !(is_personal_domain(domain) && !looks_automatic(local_of(address)))
+            && Category::ALL
+                .iter()
+                .any(|c| c.domains().iter().any(|d| domain_hit(domain, d)))
+    })
+}
+
+/// Shortest organisation name matched against folder names: shorter ones
+/// (`x`, `tui`, `ing`) are whole words of too many names.
+const MIN_NAME_LEN: usize = 4;
+
+/// One of Thierry's folders whose name holds the organisation of `key`
+/// (`@zoomit.be` → `Zoomit – documents`) as a whole word, with its full
+/// path. Catch-all folders do not count; the biggest folder wins a tie.
+fn folder_named_after(
+    key: &str,
+    folders: &[MailFolder],
+    paths: &HashMap<String, (String, bool)>,
+) -> Option<(String, String)> {
+    let org = key.strip_prefix('@')?;
+    let name = fold(org.split('.').next()?);
+    if name.chars().count() < MIN_NAME_LEN {
+        return None;
+    }
+    folders
+        .iter()
+        .filter(|f| f.well_known.is_none())
+        .filter(|f| words(&f.name).contains(&name))
+        .filter_map(|f| {
+            let (path, catch_all) = paths.get(&f.id)?;
+            (!catch_all).then_some((f, path))
+        })
+        .max_by(|a, b| a.0.total.cmp(&b.0.total).then_with(|| b.1.cmp(a.1)))
+        .map(|(f, path)| (f.id.clone(), path.clone()))
+}
+
 /// Days since the Unix epoch of an ISO 8601 date (`2026-12-14...`).
 #[must_use]
 pub fn day_number(iso: &str) -> Option<i64> {
@@ -1133,20 +1174,49 @@ pub fn analyse(
         );
         *counts.entry(decision.category).or_default() += mail.len();
         // Where Thierry already files this sender beats a guess, never a rule.
-        let learned = if decision.from_rule {
+        let mut learned = if decision.from_rule {
             None
         } else {
             learned_folder(&mail, &paths)
         };
-        let destination = match learned {
-            Some((id, path, n)) => {
+        // A person on a public mail service, or a sender TriMail knows for
+        // sure, only follows his filing when most of their mail is there:
+        // a few messages filed by hand do not decide for all the others.
+        let personal = addresses.iter().all(|a| is_personal_domain(domain_of(a)));
+        if let Some((_, path, n)) = learned
+            && (personal || recognised(&addresses))
+            && n * 2 <= mail.len()
+        {
+            decision.reason = format!(
+                "{}, et seulement {n} sur {} rangé(s) dans « {path} »",
+                decision.reason,
+                mail.len()
+            );
+            learned = None;
+        }
+        // Then one of his folders named after the sender beats a category.
+        let named = if decision.from_rule
+            || learned.is_some()
+            || personal
+            || decision.category == Category::People
+        {
+            None
+        } else {
+            folder_named_after(&key, folders, &paths)
+        };
+        let destination = match (learned, named) {
+            (Some((id, path, n)), _) => {
                 decision.reason = format!("tu en as déjà rangé {n} dans « {path} »");
                 Some(Destination::Existing {
                     id: id.to_owned(),
                     name: path.to_owned(),
                 })
             }
-            None => decision
+            (None, Some((id, path))) => {
+                decision.reason = format!("un de tes dossiers porte son nom : « {path} »");
+                Some(Destination::Existing { id, name: path })
+            }
+            (None, None) => decision
                 .folder
                 .as_ref()
                 .map(|(name, cat)| destination_for(name, *cat)),
@@ -1690,6 +1760,107 @@ mod tests {
             shop.destination.as_ref().map(Destination::name),
             Some("99 Archives")
         );
+    }
+
+    #[test]
+    fn a_few_filed_mails_do_not_decide_for_a_person() {
+        let mut folders = thierry_folders();
+        folders.push(folder("F08", "08 Informatique", None));
+        folders.push(child("F08P", "Projet Exemple", "F08"));
+        folders.push(folder("INBOX", "Boîte de réception", Some("inbox")));
+        let mut messages = Vec::new();
+        // A friend on a public mail service: 2 filed by hand, 5 in the inbox.
+        for i in 0..7 {
+            let at = if i < 2 { "F08P" } else { "INBOX" };
+            messages.push(mail(
+                &format!("a{i}"),
+                at,
+                "camille.exemple@gmail.com",
+                "Coucou",
+                "2026-11-01",
+            ));
+        }
+        // Another friend whose mail Thierry clearly files: 3 of 4.
+        for i in 0..4 {
+            let at = if i < 3 { "F08P" } else { "INBOX" };
+            messages.push(mail(
+                &format!("b{i}"),
+                at,
+                "alex.exemple@gmail.com",
+                "Projet",
+                "2026-11-01",
+            ));
+        }
+        let plan = analyse(&messages, &folders, &[], TODAY);
+        let camille = group(&plan, "camille.exemple@gmail.com");
+        assert_eq!(camille.destination, None);
+        assert!(camille.moves.is_empty());
+        assert!(
+            camille.reason.contains("seulement 2 sur 7"),
+            "{}",
+            camille.reason
+        );
+        assert_eq!(
+            dest(&plan, "alex.exemple@gmail.com").as_deref(),
+            Some("08 Informatique / Projet Exemple")
+        );
+    }
+
+    #[test]
+    fn a_known_social_network_is_not_family_mail() {
+        let mut folders = thierry_folders();
+        folders.push(folder("F11", "11 Personnel", None));
+        folders.push(child("F11F", "Famille & correspondance", "F11"));
+        folders.push(folder("INBOX", "Boîte de réception", Some("inbox")));
+        let mut messages = Vec::new();
+        for i in 0..6 {
+            let at = if i < 2 { "F11F" } else { "INBOX" };
+            messages.push(mail(
+                &format!("{i}"),
+                at,
+                "notification@facebookmail.com",
+                "Nouvelle publication",
+                "2026-11-01",
+            ));
+        }
+        let plan = analyse(&messages, &folders, &[], TODAY);
+        let meta = group(&plan, "@facebookmail.com");
+        assert_eq!(meta.category, Category::Social);
+        assert_eq!(
+            dest(&plan, "@facebookmail.com").as_deref(),
+            Some("Réseaux sociaux")
+        );
+    }
+
+    #[test]
+    fn a_folder_named_after_the_sender_wins_over_a_category() {
+        let mut folders = thierry_folders();
+        folders.push(folder("F05", "05 Logement & Fournisseurs", None));
+        folders.push(child("F05Z", "Exempla – documents fournisseurs", "F05"));
+        folders.push(folder("F12", "12 Projets ABC", None));
+        folders.push(folder("INBOX", "Boîte de réception", Some("inbox")));
+        let messages = vec![
+            mail(
+                "1",
+                "INBOX",
+                "noreply@exempla.be",
+                "Nouveau document",
+                "2026-11-01",
+            ),
+            // Too short a name to trust a match on folder words.
+            mail("2", "INBOX", "noreply@abc.be", "Votre code", "2026-11-01"),
+        ];
+        let plan = analyse(&messages, &folders, &[], TODAY);
+        let exempla = group(&plan, "@exempla.be");
+        assert_eq!(
+            exempla.destination,
+            Some(Destination::Existing {
+                id: "F05Z".to_owned(),
+                name: "05 Logement & Fournisseurs / Exempla – documents fournisseurs".to_owned(),
+            })
+        );
+        assert_eq!(exempla.moves.len(), 1);
+        assert_eq!(dest(&plan, "@abc.be").as_deref(), Some("Notifications"));
     }
 
     #[test]

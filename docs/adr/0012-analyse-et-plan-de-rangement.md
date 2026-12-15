@@ -58,3 +58,23 @@ un expert, puis apprend de ses corrections. Rien d'important ne doit se perdre.
   requête delta des messages (à vérifier au premier essai réel).
 - `rules.json` contient des adresses e-mail, en local seulement, comme le
   cache ; il n'est jamais versionné.
+
+## Révision du 2026-12-15 (revue externe)
+
+Trois propositions du plan réel étaient douteuses. Ordre des indices pour la
+destination d'un expéditeur, désormais :
+
+1. Règle de Thierry.
+2. Dossier où il range déjà cet expéditeur. **Nouveau :** pour une adresse
+   sur un service public (Gmail, Hotmail…) ou un expéditeur au domaine connu
+   (réseau social, banque…), il faut que **la majorité de tous ses mails** y
+   soit déjà ; quelques mails rangés ne décident plus pour tous les autres.
+   La raison affichée le dit (« seulement 2 sur 37 rangé(s) dans … »).
+3. **Nouveau :** un dossier de Thierry qui porte le nom de l'organisation
+   (`@exempla.be` → « Exempla – documents »), en mot entier, d'au moins
+   4 lettres ; les dossiers « fourre-tout » ne comptent pas.
+4. Catégorie devinée.
+
+Conséquence : moins de déplacements proposés pour les personnes et les
+expéditeurs connus ; ceux qui restent en place restent corrigeables à la main,
+et chaque correction devient une règle.
