@@ -1187,6 +1187,7 @@ pub fn analyse(
         }
 
         let mut cleanup = Vec::new();
+        let mut old_promos_filed = 0;
         let promos = decision.category == Category::Newsletters && !decision.from_rule;
         if decision.trash_all || promos {
             for m in &mail {
@@ -1198,16 +1199,25 @@ pub fn analyse(
                 let quarantined = names
                     .get(m.folder_id.as_str())
                     .is_some_and(|n| bare_name(n).starts_with("trimail"));
-                if (decision.trash_all || old)
-                    && !m.flagged
-                    && !quarantined
-                    && role(&m.folder_id) != "deleteditems"
+                if !(decision.trash_all || old)
+                    || m.flagged
+                    || quarantined
+                    || role(&m.folder_id) == "deleteditems"
                 {
-                    cleanup.push(PlannedMove {
-                        id: m.id.clone(),
-                        from_folder: m.folder_id.clone(),
-                    });
+                    continue;
                 }
+                // An old promotion Thierry filed himself is his choice, like
+                // in the "À ranger" step: only his own "à jeter" rule reaches it.
+                let filed = !MOVABLE.contains(&role(&m.folder_id).as_str())
+                    && !to_sort.contains(m.folder_id.as_str());
+                if filed && !decision.trash_all {
+                    old_promos_filed += 1;
+                    continue;
+                }
+                cleanup.push(PlannedMove {
+                    id: m.id.clone(),
+                    from_folder: m.folder_id.clone(),
+                });
             }
         }
 
@@ -1220,6 +1230,11 @@ pub fn analyse(
         }
         if flagged > 0 {
             notes.push(format!("{flagged} avec drapeau"));
+        }
+        if old_promos_filed > 0 {
+            notes.push(format!(
+                "{old_promos_filed} vieille(s) promo(s) rangée(s) par toi, non proposée(s) à jeter"
+            ));
         }
         let stay_note = (!notes.is_empty()).then(|| notes.join(", "));
 
@@ -1612,6 +1627,45 @@ mod tests {
         assert_eq!(plan.groups[0].category, Category::Newsletters);
         assert_eq!(plan.cleanup_count, 1);
         assert_eq!(plan.groups[0].cleanup.len(), 1);
+    }
+
+    #[test]
+    fn old_promotions_filed_by_thierry_are_not_offered() {
+        let mut folders = thierry_folders();
+        folders.push(folder("F00", "00 À vérifier", None));
+        let messages = vec![
+            // Same newsletter: one in the inbox, one filed by hand in a
+            // health folder, one waiting in "00 À vérifier".
+            mail(
+                "1",
+                "inbox",
+                "newsletter@journal.be",
+                "Soldes",
+                "2024-01-01",
+            ),
+            mail("2", "F03", "newsletter@journal.be", "Soldes", "2024-02-01"),
+            mail("3", "F00", "newsletter@journal.be", "Soldes", "2024-03-01"),
+        ];
+        let plan = analyse(&messages, &folders, &[], TODAY);
+        let journal = group(&plan, "@journal.be");
+        let ids: Vec<&str> = journal.cleanup.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["1", "3"]);
+        assert!(
+            journal
+                .stay_note
+                .as_deref()
+                .is_some_and(|n| n.contains("1 vieille(s) promo(s) rangée(s) par toi")),
+            "{:?}",
+            journal.stay_note
+        );
+
+        // His own "à jeter" rule still reaches every folder.
+        let rules = vec![Rule {
+            sender: "@journal.be".to_owned(),
+            target: Target::Trash,
+        }];
+        let plan = analyse(&messages, &folders, &rules, TODAY);
+        assert_eq!(group(&plan, "@journal.be").cleanup.len(), 3);
     }
 
     #[test]
