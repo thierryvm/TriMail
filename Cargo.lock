@@ -4720,7 +4720,7 @@ dependencies = [
 
 [[package]]
 name = "trimail-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "clap",
  "reqwest 0.12.28",
@@ -4733,7 +4733,7 @@ dependencies = [
 
 [[package]]
 name = "trimail-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ammonia",
  "keyring",
@@ -4749,7 +4749,7 @@ dependencies = [
 
 [[package]]
 name = "trimail-desktop"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "rfd",
  "serde",
