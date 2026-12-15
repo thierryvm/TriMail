@@ -45,6 +45,8 @@ pub enum Category {
     Travel,
     /// Social networks.
     Social,
+    /// Games, game stores and launchers.
+    Games,
     /// Account notifications, security codes, services.
     Notifications,
     /// Newsletters and promotions.
@@ -55,7 +57,7 @@ pub enum Category {
 
 impl Category {
     /// Every category, in display order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::People,
         Self::Bank,
         Self::Insurance,
@@ -65,6 +67,7 @@ impl Category {
         Self::Orders,
         Self::Travel,
         Self::Social,
+        Self::Games,
         Self::Notifications,
         Self::Newsletters,
         Self::Unsorted,
@@ -84,6 +87,7 @@ impl Category {
             Self::Orders => Some("Achats & livraisons"),
             Self::Travel => Some("Voyages"),
             Self::Social => Some("Réseaux sociaux"),
+            Self::Games => Some("Jeux & loisirs"),
             Self::Notifications => Some("Notifications"),
             Self::Newsletters => Some("Newsletters & promos"),
         }
@@ -107,7 +111,15 @@ impl Category {
             Self::Bank => &["banque", "banques", "bank", "finances", "compte", "comptes"],
             Self::Insurance => &["assurance", "assurances", "insurance"],
             Self::Health => &["sante", "mutuelle", "mutualite", "medical", "medecin"],
-            Self::Bills => &["facture", "factures", "invoice", "invoices", "energie"],
+            Self::Bills => &[
+                "facture",
+                "factures",
+                "invoice",
+                "invoices",
+                "energie",
+                "fournisseurs",
+                "logement",
+            ],
             Self::Admin => &[
                 "administration",
                 "administratif",
@@ -115,6 +127,9 @@ impl Category {
                 "impots",
                 "impot",
                 "etat",
+                "fiscal",
+                "fiscale",
+                "fiscales",
             ],
             Self::Orders => &[
                 "achat",
@@ -127,6 +142,7 @@ impl Category {
             ],
             Self::Travel => &["voyage", "voyages", "travel", "vacances"],
             Self::Social => &["reseaux", "social", "sociaux"],
+            Self::Games => &["jeux", "jeu", "loisirs", "gaming", "games"],
             Self::Notifications => &["notification", "notifications"],
             Self::Newsletters => &[
                 "newsletter",
@@ -285,7 +301,6 @@ impl Category {
                 "sosav",
                 "paddle.com",
                 "fastspring.com",
-                "instant-gaming",
                 "leboncoin",
                 "2ememain",
                 "torfs",
@@ -350,16 +365,36 @@ impl Category {
                 "slack",
                 "zoom.us",
                 "adobe",
-                "steampowered",
-                "epicgames",
-                "playstation",
-                "sony.com",
-                "xbox",
-                "nintendo",
                 "myedenred",
                 "edenred",
                 "sodexo",
                 "pluxee",
+            ],
+            Self::Games => &[
+                "steampowered",
+                "steamcommunity",
+                "epicgames",
+                "playstation",
+                "sonyentertainmentnetwork",
+                "sony.com",
+                "xbox",
+                "nintendo",
+                "ubisoft",
+                "riotgames",
+                "blizzard",
+                "battle.net",
+                "ea.com",
+                "gog.com",
+                "gamigo",
+                "trionworlds",
+                "wargaming",
+                "robertsspaceindustries",
+                "square-enix",
+                "roblox",
+                "instant-gaming",
+                "xsolla",
+                "coregames",
+                "dualthegame",
             ],
             Self::People | Self::Newsletters | Self::Unsorted => &[],
         }
@@ -426,7 +461,7 @@ impl Category {
                 "unsubscribe",
                 "desabonner",
             ],
-            Self::People | Self::Social | Self::Unsorted => &[],
+            Self::People | Self::Social | Self::Games | Self::Unsorted => &[],
         }
     }
 }
@@ -937,7 +972,7 @@ fn guess(addresses: &[String], subjects: &[&str], mostly_other: bool) -> (Catego
     )
 }
 
-/// Words a category folder's name starts with: a hint of any category
+/// Words a category folder's name may start with: a hint of any category
 /// (`Achats & Garanties`) or a word for "the rest" (`Autres achats`).
 fn opens_category_name(word: &str) -> bool {
     const REST: [&str; 4] = ["autres", "autre", "divers", "other"];
@@ -945,6 +980,16 @@ fn opens_category_name(word: &str) -> bool {
         || Category::ALL
             .iter()
             .any(|c| c.folder_hints().contains(&word))
+}
+
+/// A folder named "Brand - what it holds" (`Keolis - RH et administratif`):
+/// a dash after a first word that is no category word.
+fn is_brand_folder(name: &str, words: &[String]) -> bool {
+    let dashed = [" - ", " – ", " — "].iter().any(|d| name.contains(d));
+    dashed
+        && !words
+            .first()
+            .is_some_and(|first| opens_category_name(first))
 }
 
 /// Finds one of Thierry's folders for `name`: first the same name (numbers
@@ -969,7 +1014,7 @@ fn existing_folder(
         let w = words(&folder.name);
         // "MediaMarkt - achats et tickets" is MediaMarkt's folder, not the
         // home of every purchase: a name led by a brand is not a category.
-        if !w.first().is_some_and(|first| opens_category_name(first)) {
+        if is_brand_folder(&folder.name, &w) {
             continue;
         }
         let score = w.iter().filter(|w| hints.contains(&w.as_str())).count();
@@ -1463,9 +1508,10 @@ mod tests {
         ];
         let plan = analyse(&messages, &thierry_folders(), &[], TODAY);
         assert_eq!(group(&plan, "@fastspring.com").category, Category::Orders);
+        // A game store: with the games, not every order.
         assert_eq!(
             group(&plan, "@instant-gaming.com").category,
-            Category::Orders
+            Category::Games
         );
         assert_eq!(group(&plan, "@paypal.be").category, Category::Bank);
         assert_eq!(group(&plan, "@bpost.be").category, Category::Orders);
@@ -1692,6 +1738,28 @@ mod tests {
         );
         assert_eq!(pick(Category::Bills), None);
         assert_eq!(pick(Category::Admin), None);
+    }
+
+    #[test]
+    fn games_and_utilities_find_their_folders() {
+        let mut f = thierry_folders();
+        let mut add = |id: &str, name: &str| f.push(folder(id, name, None));
+        add("F05", "05 Logement & Fournisseurs");
+        add("F07", "07 Jeux & Loisirs");
+        add("F04a", "Attestations fiscales");
+        add("F05a", "Wikipower - achat groupé énergie");
+        let pick = |c: Category| {
+            existing_folder(&f, c.folder_name().unwrap_or(""), Some(c)).map(|x| x.name)
+        };
+        assert_eq!(pick(Category::Games).as_deref(), Some("07 Jeux & Loisirs"));
+        assert_eq!(
+            pick(Category::Bills).as_deref(),
+            Some("05 Logement & Fournisseurs")
+        );
+        assert_eq!(
+            pick(Category::Admin).as_deref(),
+            Some("Attestations fiscales")
+        );
     }
 
     #[test]
