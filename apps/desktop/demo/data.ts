@@ -28,6 +28,7 @@ function group(s: Seed, fromRule = false): Group {
     address, name, addresses: [address], stay_note: null, cleanup, category,
     category_label: "", reason, from_rule: fromRule, total, unread,
     last_received: "2026-12-12T09:30:00Z", destination, destination_is_new: isNew, moves,
+    moves_from: moves > 0 ? [["Boîte de réception", moves]] : [],
   };
 }
 

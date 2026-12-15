@@ -20,6 +20,7 @@ pub mod folders;
 pub mod graph_actions;
 pub mod jwt;
 pub mod loopback;
+pub mod mail_view;
 pub mod queue;
 pub mod secret;
 pub mod service;

@@ -1,10 +1,12 @@
-import { useMemo, useState } from "react";
-import { day, n, type QuarantineRow } from "../api";
+import { useEffect, useMemo, useState } from "react";
+import { day, n, type Account, type QuarantineRow } from "../api";
 import { Badge, Button, Card, Empty, Icon, PageTitle } from "../ui";
 import { Modal } from "../ui-modal";
 import { BackupGate } from "./Gate";
+import { MailReader } from "./MailReader";
 
 type Props = {
+  account: Account | null;
   rows: QuarantineRow[] | null;
   hasBackup: boolean;
   onLoad: () => void;
@@ -20,6 +22,14 @@ export function QuarantineScreen(props: Props) {
   const { rows } = props;
   const [open, setOpen] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
+  const [reading, setReading] = useState<{ list: QuarantineRow[]; index: number } | null>(null);
+
+  useEffect(() => {
+    if (!reading) return;
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setReading(null);
+    document.addEventListener("keydown", esc);
+    return () => document.removeEventListener("keydown", esc);
+  }, [reading]);
 
   const senders = useMemo<Sender[]>(() => {
     const map = new Map<string, Sender>();
@@ -112,6 +122,12 @@ export function QuarantineScreen(props: Props) {
                         <li key={r.id} className="flex items-center gap-3 px-4 py-2 pl-11 text-sm">
                           <span className="min-w-0 flex-1 truncate">{r.subject || "(sans objet)"}</span>
                           <span className="shrink-0 text-xs text-ink-2">{day(r.received)}</span>
+                          <button
+                            onClick={() => setReading({ list: s.rows, index: s.rows.indexOf(r) })}
+                            className="inline-flex shrink-0 items-center gap-1 text-xs text-accent-text hover:underline"
+                          >
+                            <Icon name="eye" className="size-3.5" /> Lire
+                          </button>
                           <button onClick={() => props.onRelease([r.id])} className="shrink-0 text-xs text-accent-text hover:underline">
                             Remettre
                           </button>
@@ -124,6 +140,22 @@ export function QuarantineScreen(props: Props) {
             </ul>
           </Card>
         </>
+      )}
+
+      {reading && props.account && reading.list[reading.index] && (
+        <div className="fixed inset-0 z-40 flex justify-end bg-black/20" onMouseDown={(e) => e.target === e.currentTarget && setReading(null)}>
+          <aside className="flex h-full w-[min(760px,92vw)] flex-col bg-window shadow-2xl ring-1 ring-line">
+            <MailReader
+              account={props.account}
+              id={reading.list[reading.index]!.id}
+              position={{ index: reading.index, total: reading.list.length }}
+              onPrev={reading.index > 0 ? () => setReading({ ...reading, index: reading.index - 1 }) : undefined}
+              onNext={reading.index < reading.list.length - 1 ? () => setReading({ ...reading, index: reading.index + 1 }) : undefined}
+              onBack={() => setReading(null)}
+              backLabel="Retour à la quarantaine"
+            />
+          </aside>
+        </div>
       )}
 
       {confirm && (

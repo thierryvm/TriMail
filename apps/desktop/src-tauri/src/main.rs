@@ -15,7 +15,7 @@ use trimail::accounts::Account;
 use trimail::analysis::{self, Category, Destination, Plan, Rule};
 use trimail::backup::BackupProgress;
 use trimail::folders::MailFolder;
-use trimail::graph_actions::MessageText;
+use trimail::graph_actions::{MailView, MessageText};
 use trimail::service::{
     Applied, BackupInfo, Batch, MessageRow, Progress, QuarantineRow, Selection, Service,
     ServiceError, Settings,
@@ -413,6 +413,37 @@ async fn open_message(account: String, id: String) -> Result<MessageText, UiErro
     off_thread(move || async move { Ok(service()?.open_message(&account, &id).await?) }).await
 }
 
+/// One mail with its layout, cleaned (ADR 0015).
+#[tauri::command]
+async fn read_mail(account: String, id: String) -> Result<MailView, UiError> {
+    if id.len() > 512 {
+        return Err(UiError("mail invalide".to_owned()));
+    }
+    off_thread(move || async move { Ok(service()?.read_mail(&account, &id).await?) }).await
+}
+
+/// Opens a mail in Outlook on the web, in the default browser. Only an
+/// Outlook address is accepted, never one written by a mail.
+#[tauri::command]
+fn open_in_outlook(url: String) -> Result<(), UiError> {
+    if !trimail::mail_view::is_outlook_link(&url) {
+        return Err(UiError("lien Outlook invalide".to_owned()));
+    }
+    let mut command = if cfg!(windows) {
+        // `explorer` hands an https address to the default browser.
+        std::process::Command::new("explorer")
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    command
+        .arg(&url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|_| UiError("impossible d'ouvrir le navigateur".to_owned()))
+}
+
 #[tauri::command]
 fn export_report(memory: State<'_, Shared>, account: String) -> Result<String, UiError> {
     let (plan, tree) = {
@@ -685,6 +716,8 @@ fn main() {
             folders,
             messages,
             open_message,
+            read_mail,
+            open_in_outlook,
             export_report,
             history,
             undo,

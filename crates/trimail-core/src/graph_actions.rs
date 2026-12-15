@@ -264,15 +264,104 @@ impl GraphActions {
             self.base,
             path_segment(id)
         );
+        let prefer = format!(r#"outlook.body-content-type="text", {IMMUTABLE_IDS}"#);
+        let value = self.get_json(&url, &prefer, MAX_MESSAGE).await?;
+        Ok(parse_message_text(&value))
+    }
+}
+
+/// A mail opened in the app's reader, its layout kept but made harmless
+/// by [`crate::mail_view`] (ADR 0015).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MailView {
+    /// Subject line.
+    pub subject: String,
+    /// Sender address, shown in full so a fake sender stands out.
+    pub from: String,
+    /// Sender name.
+    pub from_name: String,
+    /// Recipient addresses.
+    pub to: Vec<String>,
+    /// Copy addresses.
+    pub cc: Vec<String>,
+    /// `receivedDateTime`.
+    pub received: String,
+    /// Cleaned HTML body.
+    pub html: String,
+    /// What the cleaning removed.
+    pub blocked: crate::mail_view::Blocked,
+    /// Link that opens this mail in Outlook on the web, when Graph gave
+    /// one that points to Outlook.
+    pub web_link: Option<String>,
+    /// Attached files (names and sizes only, never their content).
+    pub attachments: Vec<AttachmentInfo>,
+}
+
+/// One attached file, as listed in the reader.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct AttachmentInfo {
+    /// File name.
+    pub name: String,
+    /// Size in bytes.
+    pub size: u64,
+}
+
+/// Largest attachment list read.
+const MAX_ATTACHMENT_LIST: usize = 256 * 1024;
+
+impl GraphActions {
+    /// Reads one message with its layout, cleaned. Reading does not mark
+    /// it as read and never downloads a picture or an attachment.
+    ///
+    /// # Errors
+    ///
+    /// The same classification as [`ActionSender::send`].
+    pub async fn read_mail(&self, id: &str) -> Result<MailView, Failure<SendError>> {
+        if !is_graph_id(id) {
+            return Err(Failure::Fatal(SendError::Rejected { status: 400 }));
+        }
+        let url = format!(
+            "{}messages/{}?$select=subject,from,toRecipients,ccRecipients,receivedDateTime,body,webLink,hasAttachments",
+            self.base,
+            path_segment(id)
+        );
+        let prefer = format!(r#"outlook.body-content-type="html", {IMMUTABLE_IDS}"#);
+        let value = self.get_json(&url, &prefer, MAX_MESSAGE).await?;
+        let mut view = parse_mail_view(&value);
+        if value
+            .get("hasAttachments")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            // Best effort: the mail stays readable without the list.
+            let url = format!(
+                "{}messages/{}/attachments?$select=name,size,isInline",
+                self.base,
+                path_segment(id)
+            );
+            if let Ok(list) = self
+                .get_json(&url, IMMUTABLE_IDS, MAX_ATTACHMENT_LIST)
+                .await
+            {
+                view.attachments = parse_attachments(&list);
+            }
+        }
+        Ok(view)
+    }
+
+    /// One GET that answers JSON, at most `max` bytes.
+    async fn get_json(
+        &self,
+        url: &str,
+        prefer: &str,
+        max: usize,
+    ) -> Result<serde_json::Value, Failure<SendError>> {
         let resp = self
             .http
-            .get(&url)
+            .get(url)
             .bearer_auth(self.access_token.reveal())
             .header(reqwest::header::ACCEPT, "application/json")
-            .header(
-                "Prefer",
-                format!(r#"outlook.body-content-type="text", {IMMUTABLE_IDS}"#),
-            )
+            .header("Prefer", prefer)
             .send()
             .await
             .map_err(|_| Failure::Throttled { retry_after: None })?;
@@ -288,22 +377,86 @@ impl GraphActions {
                 status: Some(status),
             })
         };
-        if resp
-            .content_length()
-            .is_some_and(|len| len > MAX_MESSAGE as u64)
-        {
+        if resp.content_length().is_some_and(|len| len > max as u64) {
             return Err(too_big());
         }
         let body = resp
             .bytes()
             .await
             .map_err(|_| Failure::Throttled { retry_after: None })?;
-        if body.len() > MAX_MESSAGE {
+        if body.len() > max {
             return Err(too_big());
         }
-        let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| too_big())?;
-        Ok(parse_message_text(&value))
+        serde_json::from_slice(&body).map_err(|_| too_big())
     }
+}
+
+fn addresses(value: &serde_json::Value, field: &str) -> Vec<String> {
+    value
+        .get(field)
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|r| r.pointer("/emailAddress/address").and_then(|a| a.as_str()))
+                .take(50)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_mail_view(value: &serde_json::Value) -> MailView {
+    let text = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let content = text("/body/content");
+    let (html, blocked) = if text("/body/contentType").eq_ignore_ascii_case("html") {
+        crate::mail_view::clean_html(&content)
+    } else {
+        (
+            crate::mail_view::text_as_html(&content),
+            crate::mail_view::Blocked::default(),
+        )
+    };
+    let web_link = Some(text("/webLink")).filter(|l| crate::mail_view::is_outlook_link(l));
+    MailView {
+        subject: text("/subject"),
+        from: text("/from/emailAddress/address"),
+        from_name: text("/from/emailAddress/name"),
+        to: addresses(value, "toRecipients"),
+        cc: addresses(value, "ccRecipients"),
+        received: text("/receivedDateTime"),
+        html,
+        blocked,
+        web_link,
+        attachments: Vec::new(),
+    }
+}
+
+fn parse_attachments(value: &serde_json::Value) -> Vec<AttachmentInfo> {
+    value
+        .get("value")
+        .and_then(serde_json::Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter(|a| a.get("isInline").and_then(serde_json::Value::as_bool) != Some(true))
+                .filter_map(|a| {
+                    Some(AttachmentInfo {
+                        name: a.get("name")?.as_str()?.chars().take(200).collect(),
+                        size: a
+                            .get("size")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0),
+                    })
+                })
+                .take(100)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn parse_message_text(value: &serde_json::Value) -> MessageText {
@@ -314,17 +467,7 @@ fn parse_message_text(value: &serde_json::Value) -> MessageText {
             .unwrap_or_default()
             .to_owned()
     };
-    let to = value
-        .get("toRecipients")
-        .and_then(serde_json::Value::as_array)
-        .map(|list| {
-            list.iter()
-                .filter_map(|r| r.pointer("/emailAddress/address").and_then(|a| a.as_str()))
-                .take(50)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let to = addresses(value, "toRecipients");
     MessageText {
         subject: text("/subject"),
         from: text("/from/emailAddress/address"),
@@ -428,6 +571,48 @@ mod tests {
         assert_eq!(text.to, vec!["me@x.be".to_owned()]);
         assert_eq!(text.body, "Hello");
         assert_eq!(parse_message_text(&json!({})).body, "");
+    }
+
+    #[test]
+    fn mail_view_is_cleaned_and_checked() {
+        let value = json!({
+            "subject": "Facture",
+            "from": { "emailAddress": { "address": "factures@fournisseur.example", "name": "Fournisseur" } },
+            "toRecipients": [{ "emailAddress": { "address": "camille@example.com" } }],
+            "ccRecipients": [{ "emailAddress": { "address": "copie@example.com" } }],
+            "receivedDateTime": "2026-12-01T10:00:00Z",
+            "webLink": "https://outlook.live.com/owa/?ItemID=AQ%2F&viewmodel=ReadMessageItem",
+            "body": { "contentType": "html", "content": "<p>Bonjour</p><img src=\"https://t.example/p.gif\"><script>x()</script>" }
+        });
+        let view = parse_mail_view(&value);
+        assert_eq!(view.html, "<p>Bonjour</p><img>");
+        assert_eq!(view.blocked.images, 1);
+        assert_eq!(view.cc, vec!["copie@example.com".to_owned()]);
+        assert!(view.web_link.is_some());
+
+        let text = parse_mail_view(&json!({
+            "webLink": "https://phishing.example/owa",
+            "body": { "contentType": "text", "content": "<b>pas du HTML</b>" }
+        }));
+        assert!(text.html.starts_with("<pre"));
+        assert!(!text.html.contains("<b>"));
+        assert_eq!(text.web_link, None);
+    }
+
+    #[test]
+    fn attachments_skip_inline_pictures() {
+        let list = parse_attachments(&json!({ "value": [
+            { "name": "facture.pdf", "size": 1234, "isInline": false },
+            { "name": "logo.png", "size": 99, "isInline": true },
+            { "size": 5 }
+        ]}));
+        assert_eq!(
+            list,
+            vec![AttachmentInfo {
+                name: "facture.pdf".to_owned(),
+                size: 1234
+            }]
+        );
     }
 
     #[test]

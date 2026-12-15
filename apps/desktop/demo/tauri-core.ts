@@ -53,6 +53,19 @@ export async function invoke<T>(cmd: string, args: Record<string, unknown> = {})
     case "folders": return r(d.FOLDERS);
     case "messages": return r(d.messages(String(args.group)));
     case "open_message": return r({ subject: "Votre extrait de compte de novembre", from: "info@lumen-banque.example", from_name: "Banque Lumen", to: ["camille@example.com"], received: "2026-12-12T09:30:00Z", body: "Bonjour Camille,\n\nVotre extrait de compte de novembre est disponible dans votre espace client.\n\nBanque Lumen (exemple fictif)" });
+    case "read_mail": return r({
+      subject: "Votre extrait de compte de novembre",
+      from: "info@lumen-banque.example",
+      from_name: "Banque Lumen",
+      to: ["camille@example.com"],
+      cc: [],
+      received: "2026-12-12T09:30:00Z",
+      html: '<table width="100%" cellpadding="0" style="font-family: Arial"><tr><td bgcolor="#0f3d5e" style="padding: 18px; color: #ffffff; font-size: 20px; font-weight: bold">Banque Lumen</td></tr><tr><td style="padding: 18px"><p>Bonjour Camille,</p><p>Votre <b>extrait de compte de novembre</b> est disponible dans votre espace client.</p><table cellpadding="6" style="border: 1px solid #dddddd; margin: 12px 0"><tr><td>Solde au 30/11</td><td align="right"><b>1 284,50 €</b></td></tr><tr><td>Opérations</td><td align="right">23</td></tr></table><p><a>Consulter mon extrait</a></p><img alt="(logo)"><p style="color: #777777; font-size: 12px">Banque Lumen (exemple fictif)</p></td></tr></table>',
+      blocked: { images: 2, links: 1 },
+      web_link: "https://outlook.live.com/owa/?ItemID=demo&viewmodel=ReadMessageItem",
+      attachments: [{ name: "extrait-novembre.pdf", size: 184320 }],
+    });
+    case "open_in_outlook": return r(undefined);
     case "export_report": return r("D:\\Sauvegardes\\TriMail\\rapport.csv");
     case "mailbox": await wait(600); return r(d.TREE);
     case "backup_state": return r(d.backupState(backedUp));
