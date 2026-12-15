@@ -878,6 +878,9 @@ struct Topic {
     folder_words: &'static [&'static str],
     /// Whether mail from people Thierry writes to may follow the topic.
     people_too: bool,
+    /// How many subjects must name the theme: common words ("histoire",
+    /// "période", "tuto") in one lone subject do not make a theme.
+    min_hits: usize,
 }
 
 /// School: teachers write to parents, and those mail belong with the
@@ -928,6 +931,7 @@ const TOPICS: [Topic; 4] = [
         ],
         folder_words: &["scolarite", "ecole", "school", "scolaire"],
         people_too: true,
+        min_hits: 2,
     },
     Topic {
         subject_words: &[
@@ -959,6 +963,7 @@ const TOPICS: [Topic; 4] = [
         ],
         folder_words: &["securite", "security"],
         people_too: false,
+        min_hits: 1,
     },
     Topic {
         subject_words: &[
@@ -975,6 +980,7 @@ const TOPICS: [Topic; 4] = [
         ],
         folder_words: &["formation", "formations", "training", "apprentissage"],
         people_too: false,
+        min_hits: 2,
     },
     Topic {
         subject_words: &[
@@ -991,6 +997,7 @@ const TOPICS: [Topic; 4] = [
         ],
         folder_words: &["repas", "edenred", "pluxee", "sodexo", "monizze"],
         people_too: false,
+        min_hits: 1,
     },
 ];
 
@@ -1015,7 +1022,7 @@ fn topic_folder(
                 .iter()
                 .filter(|s| topic.subject_words.iter().any(|w| s.contains(w)))
                 .count();
-            if hits * 2 <= folded.len() {
+            if hits * 2 <= folded.len() || hits < topic.min_hits {
                 return None;
             }
             folder_with_words(topic.folder_words, folders, paths)
@@ -1388,10 +1395,28 @@ pub fn analyse(
         .iter()
         .filter(|m| role(&m.folder_id) == "sentitems")
         .collect();
-    let me: HashSet<String> = sent
+    let mut me: HashSet<String> = sent
         .iter()
         .filter_map(|m| m.from.as_ref().map(|f| f.to_lowercase()))
         .collect();
+    // His other mailboxes (Gmail, iCloud…) write under his own full name:
+    // mail he sends himself is never someone else's to file.
+    let my_names: HashSet<String> = sent
+        .iter()
+        .filter_map(|m| m.from_name.as_deref())
+        .map(|n| words(n).join(" "))
+        .filter(|n| n.split(' ').count() >= 2)
+        .collect();
+    me.extend(
+        messages
+            .iter()
+            .filter(|m| {
+                m.from_name
+                    .as_deref()
+                    .is_some_and(|n| my_names.contains(&words(n).join(" ")))
+            })
+            .filter_map(|m| m.from.as_ref().map(|f| f.to_lowercase())),
+    );
     let family = family_name(&sent);
     let people: HashSet<String> = sent
         .iter()
@@ -1670,7 +1695,11 @@ pub fn analyse(
             notes.push(format!("{n} déjà rangé(s) par toi dans « {name} »"));
         }
         if flagged > 0 {
-            notes.push(format!("{flagged} avec drapeau"));
+            notes.push(if flagged == 1 {
+                "1 avec drapeau, qui ne bouge pas".to_owned()
+            } else {
+                format!("{flagged} avec drapeau, qui ne bougent pas")
+            });
         }
         if old_promos_filed > 0 {
             notes.push(format!(
@@ -1992,7 +2021,7 @@ mod tests {
         let note = g.stay_note.clone().unwrap_or_default();
         assert!(note.contains("1 déjà dans le bon dossier"), "{note}");
         assert!(note.contains("« 03 Santé & Mutuelle »"), "{note}");
-        assert!(note.contains("1 avec drapeau"), "{note}");
+        assert!(note.contains("1 avec drapeau, qui ne bouge pas"), "{note}");
         let unknown = analyse(
             &[mail("9", "inbox", "bob@acme.example", "Hi", "2026-12-01")],
             &[],
@@ -2190,6 +2219,72 @@ mod tests {
         assert_ne!(
             dest(&plan, "@coffre-zorglub.com").as_deref(),
             Some("Autres formations & cours en ligne")
+        );
+    }
+
+    #[test]
+    fn his_other_mailboxes_are_never_senders() {
+        let mut gmail = mail("1", "archive", "jean.ex@gmail.com", "Note", "2026-11-01");
+        gmail.from_name = Some("jean Exemplaire".to_owned());
+        let mut icloud = mail("2", "inbox", "jean@icloud.com", "Photos", "2026-11-02");
+        icloud.from_name = Some("Jean EXEMPLAIRE".to_owned());
+        // A relative shares only the family name: still a sender.
+        let mut sister = mail("3", "inbox", "marie@gmail.com", "Coucou", "2026-11-03");
+        sister.from_name = Some("Marie Exemplaire".to_owned());
+        let messages = vec![sent_by_me(&["ami@exemple.be"]), gmail, icloud, sister];
+        let plan = analyse(&messages, &home_folders(), &[], TODAY);
+        assert!(plan.groups.iter().all(|g| {
+            g.addresses
+                .iter()
+                .all(|a| a != "jean.ex@gmail.com" && a != "jean@icloud.com")
+        }));
+        assert!(
+            plan.groups
+                .iter()
+                .any(|g| g.addresses.iter().any(|a| a == "marie@gmail.com"))
+        );
+    }
+
+    #[test]
+    fn one_lone_subject_is_not_a_school_or_course_theme() {
+        let mut folders = home_folders();
+        folders.push(folder("F10a", "Autres formations & cours en ligne", None));
+        let messages = vec![
+            mail(
+                "1",
+                "inbox",
+                "info@eaux-zorglub.be",
+                "Horaire de la période de relève",
+                "2026-11-01",
+            ),
+            mail(
+                "2",
+                "inbox",
+                "news@outils-zorglub.com",
+                "Notre nouveau tuto",
+                "2026-11-02",
+            ),
+            mail(
+                "3",
+                "inbox",
+                "help@app-zorglub.io",
+                "Verify your email",
+                "2026-11-03",
+            ),
+        ];
+        let plan = analyse(&messages, &folders, &[], TODAY);
+        assert_ne!(
+            dest(&plan, "@eaux-zorglub.be").as_deref(),
+            Some("Scolarité & école")
+        );
+        assert_ne!(
+            dest(&plan, "@outils-zorglub.com").as_deref(),
+            Some("Autres formations & cours en ligne")
+        );
+        // A security code is clear on its own.
+        assert_eq!(
+            dest(&plan, "@app-zorglub.io").as_deref(),
+            Some("Sécurité & comptes")
         );
     }
 
