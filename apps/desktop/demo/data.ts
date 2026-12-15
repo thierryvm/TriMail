@@ -58,6 +58,8 @@ export function plan(): PlanView {
     cleanup_count: groups.reduce((a, g) => a + g.cleanup, 0),
     by_category: [...by.entries()].filter(([, c]) => c > 0).map(([category, count]) => ({ category, label: LABELS[category], count })),
     groups,
+    read_at: 1797271200,
+    new_mails: 12,
   };
 }
 

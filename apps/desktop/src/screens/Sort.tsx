@@ -88,7 +88,7 @@ export function SortScreen(props: Props) {
         actions={
           <>
             <Button kind="secondary" small onClick={props.onExport}>Exporter le rapport</Button>
-            <Button kind="secondary" small onClick={props.onAnalyse}>Relire la boîte</Button>
+            <Button kind="secondary" small onClick={props.onAnalyse}>Chercher les nouveaux mails</Button>
           </>
         }
       />

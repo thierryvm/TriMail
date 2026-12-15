@@ -31,6 +31,7 @@ const RULES_FILE: &str = "rules.json";
 const HISTORY_FILE: &str = "history.json";
 const SETTINGS_FILE: &str = "settings.json";
 const BACKUPS_FILE: &str = "backups.json";
+const ANALYSES_FILE: &str = "analyses.json";
 
 /// Folder where "À jeter" puts mail. Only Thierry empties it: Outlook.com
 /// may empty Deleted Items on its own, this one it leaves alone.
@@ -224,6 +225,58 @@ pub struct BackupInfo {
     pub in_backup: usize,
 }
 
+/// The last analysis of one account, kept between two launches: the
+/// folder tree it saw and when. The mail itself stays in the cache, which
+/// the next analysis only tops up (delta); the mailbox remains the truth.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedAnalysis {
+    /// Account id.
+    pub account: String,
+    /// When it ended (Unix seconds).
+    pub at: u64,
+    /// Mail that arrived since the analysis before it; `None` for a first
+    /// reading.
+    pub new_mails: Option<usize>,
+    /// The folder tree, with Outlook's counts at that time.
+    pub tree: Vec<MailFolder>,
+}
+
+/// An analysis ready to show: the tree, the plan and when it was read.
+#[derive(Debug, Clone)]
+pub struct Analysis {
+    /// The folder tree.
+    pub tree: Vec<MailFolder>,
+    /// The plan, computed from the cache and today's rules.
+    pub plan: Plan,
+    /// When the mailbox was last read (Unix seconds).
+    pub at: u64,
+    /// Mail that arrived since the analysis before it.
+    pub new_mails: Option<usize>,
+}
+
+/// The saved analysis of `account` in `path`, if any.
+fn recall(path: &std::path::Path, account: &str) -> Result<Option<SavedAnalysis>, ServiceError> {
+    let all: Vec<SavedAnalysis> = read_json(path)?;
+    Ok(all.into_iter().find(|a| a.account == account))
+}
+
+/// Saves `saved` in `path`, replacing the one of the same account.
+fn remember(path: &std::path::Path, saved: SavedAnalysis) -> Result<(), ServiceError> {
+    let mut all: Vec<SavedAnalysis> = read_json(path)?;
+    all.retain(|a| a.account != saved.account);
+    all.push(saved);
+    write_json(path, &all)
+}
+
+/// Mail in `after` whose id was not in `before`. Ids are immutable (ADR
+/// 0011), so a mail moved to another folder is not counted as new.
+fn count_new(
+    before: &std::collections::HashSet<String>,
+    after: &[crate::cache::MessageMeta],
+) -> usize {
+    after.iter().filter(|m| !before.contains(&m.id)).count()
+}
+
 /// Entry point of every operation.
 #[derive(Debug)]
 pub struct Service {
@@ -400,6 +453,90 @@ impl Service {
         let cache = Self::cache(&account)?;
         let messages = cache.all_messages()?;
         Ok(analysis::analyse(&messages, tree, &self.rules()?, today))
+    }
+
+    /// Reads what changed in the mailbox since last time (delta), then
+    /// analyses the whole cache and keeps the result for the next launch.
+    ///
+    /// # Errors
+    ///
+    /// When Graph, the cache or the saved-analysis file fails.
+    pub async fn analyse(
+        &self,
+        account_id: &str,
+        today: &str,
+        progress: impl FnMut(Progress),
+    ) -> Result<Analysis, ServiceError> {
+        let account = self.account(account_id)?;
+        let before: std::collections::HashSet<String> = Self::cache(&account)?
+            .all_messages()?
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let tree = self.refresh(account_id, progress).await?;
+        let after = Self::cache(&account)?.all_messages()?;
+        let new_mails = (!before.is_empty()).then(|| count_new(&before, &after));
+        let plan = analysis::analyse(&after, &tree, &self.rules()?, today);
+        let at = unix_now();
+        remember(
+            &self.settings_path(ANALYSES_FILE)?,
+            SavedAnalysis {
+                account: account.id.clone(),
+                at,
+                new_mails,
+                tree: tree.clone(),
+            },
+        )?;
+        Ok(Analysis {
+            tree,
+            plan,
+            at,
+            new_mails,
+        })
+    }
+
+    /// The last analysis, rebuilt offline from the cache: what the app shows
+    /// at launch, before any new reading. `None` before a first analysis.
+    ///
+    /// # Errors
+    ///
+    /// When the cache or the saved-analysis file cannot be read.
+    pub fn last_analysis(
+        &self,
+        account_id: &str,
+        today: &str,
+    ) -> Result<Option<Analysis>, ServiceError> {
+        let account = self.account(account_id)?;
+        let Some(saved) = recall(&self.settings_path(ANALYSES_FILE)?, &account.id)? else {
+            return Ok(None);
+        };
+        let messages = Self::cache(&account)?.all_messages()?;
+        if messages.is_empty() {
+            // The cache was rebuilt (new schema): a fresh reading is needed.
+            return Ok(None);
+        }
+        let plan = analysis::analyse(&messages, &saved.tree, &self.rules()?, today);
+        Ok(Some(Analysis {
+            tree: saved.tree,
+            plan,
+            at: saved.at,
+            new_mails: saved.new_mails,
+        }))
+    }
+
+    /// Keeps a newer folder tree (after a folder was created) for the next
+    /// launch, without changing when the mailbox was read.
+    ///
+    /// # Errors
+    ///
+    /// When the saved-analysis file cannot be written.
+    pub fn keep_tree(&self, account_id: &str, tree: &[MailFolder]) -> Result<(), ServiceError> {
+        let path = self.settings_path(ANALYSES_FILE)?;
+        if let Some(mut saved) = recall(&path, account_id)? {
+            saved.tree = tree.to_vec();
+            remember(&path, saved)?;
+        }
+        Ok(())
     }
 
     /// The folder tree only, with Outlook's counts: quick, for the
@@ -1355,6 +1492,47 @@ mod tests {
         assert_eq!(found.get("m2").map(String::as_str), Some("promo"));
         assert!(quarantine_id(&tree[..2]).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn analysis_survives_a_restart() -> Result<(), ServiceError> {
+        let dir = std::env::temp_dir().join(format!(
+            "trimail-analyses-{}-{}",
+            std::process::id(),
+            unix_now()
+        ));
+        let path = dir.join(ANALYSES_FILE);
+        assert!(recall(&path, "a1")?.is_none());
+        let tree = vec![folder("in", "Boîte de réception", None, Some("inbox"))];
+        for (account, at) in [("a1", 10), ("a2", 20), ("a1", 30)] {
+            remember(
+                &path,
+                SavedAnalysis {
+                    account: account.to_owned(),
+                    at,
+                    new_mails: Some(3),
+                    tree: tree.clone(),
+                },
+            )?;
+        }
+        let back = recall(&path, "a1")?.ok_or(ServiceError::CachePath)?;
+        assert_eq!(back.at, 30);
+        assert_eq!(back.tree, tree);
+        assert_eq!(recall(&path, "a2")?.map(|a| a.at), Some(20));
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn only_unseen_ids_count_as_new() {
+        let before: std::collections::HashSet<String> =
+            ["m1", "m2"].iter().map(|s| (*s).to_owned()).collect();
+        // m1 moved to another folder: same immutable id, not new.
+        let after = vec![
+            crate::cache::tests::meta("m1", "archive"),
+            crate::cache::tests::meta("m3", "inbox"),
+        ];
+        assert_eq!(count_new(&before, &after), 1);
     }
 
     #[test]
