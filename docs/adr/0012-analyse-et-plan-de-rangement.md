@@ -78,3 +78,27 @@ destination d'un expéditeur, désormais :
 Conséquence : moins de déplacements proposés pour les personnes et les
 expéditeurs connus ; ceux qui restent en place restent corrigeables à la main,
 et chaque correction devient une règle.
+
+## Révision du 15 décembre 2026 : thèmes, famille et rejeu sur la vraie boîte
+
+Le plan a été rejoué sur la boîte exportée de Thierry et comparé à un plan de
+référence fait à la main, mail par mail : 42 % d'accord. Trois règles générales
+ont été ajoutées. Aucune ne contient un expéditeur de Thierry.
+
+Entre l'étape 3 et l'étape 4, dans cet ordre :
+
+- **Thème** : si la majorité des objets d'un expéditeur parle d'école (devoir,
+  bulletin, cours…) ou de sécurité (code, connexion, mot de passe…), ses mails
+  vont dans le dossier de Thierry pour ce thème (« Scolarité & école »,
+  « Sécurité & comptes »). **Exception à la règle des personnes** : l'école
+  s'applique aussi aux personnes à qui il écrit, par exemple les professeurs.
+  La sécurité l'emporte aussi sur un dossier rangé à la main, car quelques
+  achats rangés ne font pas des alertes de compte des achats.
+- **Famille** : un expéditeur qui porte son nom de famille (lu sur ses mails
+  envoyés) va dans son dossier « Famille ».
+- Ces règles n'utilisent que des dossiers **existants**. Elles n'en créent
+  jamais.
+
+« À jeter » propose aussi les vieux avis de non-remise (mailer-daemon,
+postmaster). Chaque avis est jugé sur son propre expéditeur, pour ne jamais
+entraîner tout un groupe.
