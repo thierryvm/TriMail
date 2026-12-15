@@ -71,6 +71,10 @@ export type PlanView = {
   cleanup_count: number;
   by_category: { category: Category; label: string; count: number }[];
   groups: Group[];
+  /** When the mailbox was last read (Unix seconds). */
+  read_at: number | null;
+  /** Mail that arrived since the reading before it. */
+  new_mails: number | null;
 };
 
 export type Target =
@@ -162,6 +166,8 @@ export const api = {
   login: () => invoke<Account>("login"),
   analyse: (account: string) => invoke<PlanView>("analyse", { account }),
   replan: (account: string) => invoke<PlanView>("replan", { account }),
+  /** The last analysis, rebuilt offline at launch; null before the first. */
+  resume: (account: string) => invoke<PlanView | null>("resume", { account }),
   apply: (account: string, senders: string[], trash: string[]) =>
     invoke<Applied>("apply", { account, senders, trash }),
   folders: (account: string) => invoke<FolderOption[]>("folders", { account }),

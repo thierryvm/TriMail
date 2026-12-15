@@ -36,6 +36,7 @@ export async function invoke<T>(cmd: string, args: Record<string, unknown> = {})
       await progress("progress", 3667, 40, (i) => `Lecture de « ${FOLDERS[i % FOLDERS.length]} »`, 2600);
       return r(d.plan());
     case "replan": return r(d.plan());
+    case "resume": return r(null);
     case "apply": {
       const senders = (args.senders as string[]) ?? [];
       const trash = (args.trash as string[]) ?? [];

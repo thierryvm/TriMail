@@ -26,7 +26,13 @@ use trimail::service::{
 struct Memory {
     trees: HashMap<String, Vec<MailFolder>>,
     plans: HashMap<String, Plan>,
+    /// When each mailbox was last read, and the new mail found then.
+    stamps: HashMap<String, Stamp>,
 }
+
+/// When a mailbox was read (Unix seconds) and the mail new since the
+/// reading before it.
+type Stamp = (u64, Option<usize>);
 
 type Shared = Mutex<Memory>;
 
@@ -106,6 +112,10 @@ struct PlanView {
     cleanup_count: usize,
     by_category: Vec<CategoryView>,
     groups: Vec<GroupView>,
+    /// When the mailbox was last read (Unix seconds).
+    read_at: Option<u64>,
+    /// Mail that arrived since the reading before it.
+    new_mails: Option<usize>,
 }
 
 const WELL_KNOWN_NAMES: [(&str, &str); 6] = [
@@ -117,7 +127,7 @@ const WELL_KNOWN_NAMES: [(&str, &str); 6] = [
     ("deleteditems", "Éléments supprimés"),
 ];
 
-fn view(plan: &Plan, tree: &[MailFolder]) -> PlanView {
+fn view(plan: &Plan, tree: &[MailFolder], stamp: Option<Stamp>) -> PlanView {
     let paths = analysis::folder_paths(tree);
     let name_of = |id: &str| -> String {
         if let Some((_, n)) = WELL_KNOWN_NAMES.iter().find(|(w, _)| *w == id) {
@@ -138,6 +148,8 @@ fn view(plan: &Plan, tree: &[MailFolder]) -> PlanView {
     };
     let folders = tree.len();
     PlanView {
+        read_at: stamp.map(|s| s.0),
+        new_mails: stamp.and_then(|s| s.1),
         analysed: plan.analysed,
         folders,
         new_folders: plan.new_folders.clone(),
@@ -198,8 +210,8 @@ async fn login() -> Result<Account, UiError> {
     off_thread(|| async { Ok(service()?.login(None).await?) }).await
 }
 
-/// Reads the whole mailbox, then analyses it. Progress goes out as
-/// `progress` events.
+/// Reads what changed in the mailbox since last time, then analyses it.
+/// Progress goes out as `progress` events.
 #[tauri::command]
 async fn analyse(
     app: tauri::AppHandle,
@@ -207,21 +219,39 @@ async fn analyse(
     account: String,
 ) -> Result<PlanView, UiError> {
     let id = account.clone();
-    let (tree, plan) = off_thread(move || async move {
+    let done = off_thread(move || async move {
         let svc = service()?;
-        let tree = svc
-            .refresh(&id, |p: Progress| {
+        Ok(svc
+            .analyse(&id, &analysis::today_iso(), |p: Progress| {
                 let _ = app.emit("progress", p);
             })
-            .await?;
-        let plan = svc.plan(&id, &tree, &analysis::today_iso())?;
-        Ok((tree, plan))
+            .await?)
     })
     .await?;
-    let shown = view(&plan, &tree);
+    keep(&memory, account, done)
+}
+
+/// The last analysis, rebuilt offline at launch; `None` before the first.
+#[tauri::command]
+fn resume(memory: State<'_, Shared>, account: String) -> Result<Option<PlanView>, UiError> {
+    match service()?.last_analysis(&account, &analysis::today_iso())? {
+        Some(done) => Ok(Some(keep(&memory, account, done)?)),
+        None => Ok(None),
+    }
+}
+
+/// Puts an analysis in memory and returns what the screen shows.
+fn keep(
+    memory: &State<'_, Shared>,
+    account: String,
+    done: trimail::service::Analysis,
+) -> Result<PlanView, UiError> {
+    let stamp = (done.at, done.new_mails);
+    let shown = view(&done.plan, &done.tree, Some(stamp));
     let mut mem = memory.lock().map_err(|_| lost())?;
-    mem.trees.insert(account.clone(), tree);
-    mem.plans.insert(account, plan);
+    mem.trees.insert(account.clone(), done.tree);
+    mem.plans.insert(account.clone(), done.plan);
+    mem.stamps.insert(account, stamp);
     Ok(shown)
 }
 
@@ -232,7 +262,7 @@ fn replan(memory: State<'_, Shared>, account: String) -> Result<PlanView, UiErro
     let mut mem = memory.lock().map_err(|_| lost())?;
     let tree = mem.trees.get(&account).cloned().unwrap_or_default();
     let plan = svc.plan(&account, &tree, &analysis::today_iso())?;
-    let shown = view(&plan, &tree);
+    let shown = view(&plan, &tree, mem.stamps.get(&account).copied());
     mem.plans.insert(account, plan);
     Ok(shown)
 }
@@ -267,8 +297,10 @@ async fn apply(
                 let _ = app.emit("progress", p);
             })
             .await?;
-        // A folder may have been created: the next plan must know it.
+        // A folder may have been created: the next plan, and the next
+        // launch, must know it.
         let tree = svc.folder_tree(&id).await.unwrap_or(tree);
+        let _ = svc.keep_tree(&id, &tree);
         Ok((applied, tree))
     })
     .await?;
@@ -711,6 +743,7 @@ fn main() {
             accounts,
             login,
             analyse,
+            resume,
             replan,
             apply,
             folders,

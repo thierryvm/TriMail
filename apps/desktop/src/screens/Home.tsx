@@ -53,8 +53,12 @@ export function Home(props: Props) {
     {
       done: Boolean(plan),
       title: "Analyser la boîte",
-      text: plan ? `${n(plan.analysed)} mails lus dans ${n(plan.folders)} dossiers.` : "Je lis chaque dossier et je prépare un plan complet.",
-      action: <Button kind={plan ? "secondary" : "primary"} small onClick={props.onAnalyse}>{plan ? "Relire" : "Analyser"}</Button>,
+      text: plan
+        ? `${n(plan.analysed)} mails lus dans ${n(plan.folders)} dossiers${plan.read_at ? `, le ${when(plan.read_at)}` : ""}.${
+            plan.new_mails === null ? "" : ` ${n(plan.new_mails)} nouveau${plan.new_mails > 1 ? "x" : ""} depuis la fois d'avant.`
+          }`
+        : "Je lis chaque dossier et je prépare un plan complet.",
+      action: <Button kind={plan ? "secondary" : "primary"} small onClick={props.onAnalyse}>{plan ? "Chercher les nouveaux" : "Analyser"}</Button>,
     },
     {
       done: false,

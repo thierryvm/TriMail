@@ -178,12 +178,36 @@ export default function App() {
     }
   };
 
+  // The last analysis comes back at launch (and after an update): no need
+  // to read the whole mailbox again to see the plan.
+  useEffect(() => {
+    if (!account) return;
+    let current = true;
+    api
+      .resume(account.id)
+      .then((view) => {
+        if (current && view) {
+          showPlan(view);
+          void loadFolders(account);
+        }
+      })
+      .catch(() => {
+        /* a fresh analysis will do */
+      });
+    return () => {
+      current = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [account]);
+
   const analyse = async () => {
     if (!account) return;
     const view = await run(
-      "J'analyse toute ta boîte…",
+      plan ? "Je cherche les nouveaux mails…" : "J'analyse toute ta boîte…",
       () => api.analyse(account.id),
-      "Je lis chaque dossier et chaque sous-dossier. La première fois, ça peut prendre quelques minutes.",
+      plan
+        ? "Je ne relis que ce qui a changé depuis la dernière fois : ça va vite."
+        : "Je lis chaque dossier et chaque sous-dossier. La première fois, ça peut prendre quelques minutes. Ensuite, TriMail ne relit que les nouveautés.",
     );
     if (view) {
       showPlan(view);
