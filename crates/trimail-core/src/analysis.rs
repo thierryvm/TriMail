@@ -594,6 +594,33 @@ pub struct Plan {
 /// promotions.
 pub const OLD_PROMO_DAYS: i64 = 365;
 
+/// Categories whose old promotional mail is offered for the bin, one by one.
+const STRAY_PROMO_CATEGORIES: [Category; 4] = [
+    Category::Orders,
+    Category::Notifications,
+    Category::Games,
+    Category::Unsorted,
+];
+
+/// Whether a subject is plainly an advert. Stricter than the Newsletters
+/// words: "offre" alone also means a job or an energy offer.
+fn is_promo_subject(subject: Option<&str>) -> bool {
+    const WORDS: [&str; 10] = [
+        "newsletter",
+        "promo",
+        "soldes",
+        "black friday",
+        "% de reduction",
+        "remise",
+        "vente flash",
+        "derniers jours",
+        "bon d'achat",
+        "livraison offerte",
+    ];
+    let folded = fold(subject.unwrap_or_default());
+    WORDS.iter().any(|w| folded.contains(w))
+}
+
 /// Folders whose mail the plan may move: the inbox and the archive. Mail
 /// Thierry already filed elsewhere is his choice and stays.
 const MOVABLE: [&str; 2] = ["inbox", "archive"];
@@ -1319,8 +1346,15 @@ pub fn analyse(
         let mut cleanup = Vec::new();
         let mut old_promos_filed = 0;
         let promos = decision.category == Category::Newsletters && !decision.from_rule;
-        if decision.trash_all || promos {
+        // Any other company may send a promotion now and then: an old one
+        // is offered too, unless the sender matters (bank, insurer, State…).
+        let stray_promos =
+            !decision.from_rule && STRAY_PROMO_CATEGORIES.contains(&decision.category);
+        if decision.trash_all || promos || stray_promos {
             for m in &mail {
+                if !(decision.trash_all || promos) && !is_promo_subject(m.subject.as_deref()) {
+                    continue;
+                }
                 let old = m
                     .received
                     .as_deref()
@@ -1738,6 +1772,48 @@ mod tests {
         );
         assert_eq!(pick(Category::Bills), None);
         assert_eq!(pick(Category::Admin), None);
+    }
+
+    #[test]
+    fn old_adverts_of_any_company_are_offered_for_the_bin() {
+        let messages = vec![
+            mail(
+                "1",
+                "inbox",
+                "service@ikea.com",
+                "Vente flash : -30 %",
+                "2022-03-01",
+            ),
+            mail(
+                "2",
+                "inbox",
+                "service@ikea.com",
+                "Votre commande est expédiée",
+                "2022-03-02",
+            ),
+            mail(
+                "3",
+                "inbox",
+                "service@ikea.com",
+                "Soldes d'hiver",
+                "2026-12-01",
+            ),
+            mail(
+                "4",
+                "inbox",
+                "info@belfius.be",
+                "Promo sur nos comptes",
+                "2022-03-01",
+            ),
+        ];
+        let plan = analyse(&messages, &thierry_folders(), &[], TODAY);
+        let trash: Vec<&str> = plan
+            .groups
+            .iter()
+            .flat_map(|g| g.cleanup.iter().map(|p| p.id.as_str()))
+            .collect();
+        // Only the old advert: not the order, not the recent sale.
+        assert_eq!(trash, vec!["1"]);
     }
 
     #[test]
