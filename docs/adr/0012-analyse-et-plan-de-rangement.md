@@ -110,3 +110,8 @@ entraîner tout un groupe.
 - La sécurité reconnaît aussi OAuth, la double authentification et la vérification d'adresse.
 - Les salles de sport (Basic-Fit…) rejoignent la santé.
 - Rejeu sur la vraie boîte : 59,3 % d'accord avec l'analyse de Claude, 62,0 % après ce changement.
+
+### Complément : dossier au nom d'un expéditeur
+
+- Un dossier dont le premier mot est le nom d'une entreprise qui écrit à Thierry (« Microsoft achat ») est le dossier de cette entreprise, même sans tiret. Il n'accueille plus les colis UPS, bpost ou SOSav.
+- Trouvé en vérifiant la 0.6.0 sur la vraie boîte avant le premier rangement. Le rejeu compte maintenant la taille réelle des dossiers, comme l'appli.
