@@ -1233,9 +1233,11 @@ fn opens_category_name(word: &str) -> bool {
 
 /// A folder named "Brand - what it holds" (`Keolis - RH et administratif`):
 /// a dash after a first word that is no category word.
-fn is_brand_folder(name: &str, words: &[String]) -> bool {
+fn is_brand_folder(name: &str, words: &[String], brands: &HashSet<String>) -> bool {
     let dashed = [" - ", " – ", " — "].iter().any(|d| name.contains(d));
-    dashed
+    // "Microsoft achat": led by the name of a company that writes to him.
+    let branded = words.first().is_some_and(|first| brands.contains(first));
+    (dashed || branded)
         && !words
             .first()
             .is_some_and(|first| opens_category_name(first))
@@ -1248,6 +1250,7 @@ fn existing_folder(
     folders: &[MailFolder],
     name: &str,
     category: Option<Category>,
+    brands: &HashSet<String>,
 ) -> Option<MailFolder> {
     let wanted = bare_name(name);
     if let Some(found) = folders
@@ -1263,7 +1266,7 @@ fn existing_folder(
         let w = words(&folder.name);
         // "MediaMarkt - achats et tickets" is MediaMarkt's folder, not the
         // home of every purchase: a name led by a brand is not a category.
-        if is_brand_folder(&folder.name, &w) {
+        if is_brand_folder(&folder.name, &w, brands) {
             continue;
         }
         let score = w.iter().filter(|w| hints.contains(&w.as_str())).count();
@@ -1413,6 +1416,15 @@ pub fn analyse(
         by_group.entry(key).or_default().push(message);
     }
 
+    // Companies that write to him (`@microsoft.com` → `microsoft`): a
+    // folder named after one is that company's, not a category's home.
+    let brands: HashSet<String> = by_group
+        .keys()
+        .filter_map(|k| k.strip_prefix('@'))
+        .filter_map(|org| org.split('.').next())
+        .map(fold)
+        .filter(|n| n.chars().count() >= MIN_NAME_LEN)
+        .collect();
     let paths = folder_paths(folders);
     // "00 À vérifier" and the like are waiting rooms: their mail is sorted
     // like the inbox's.
@@ -1442,7 +1454,7 @@ pub fn analyse(
                         name: path.clone(),
                     };
                 }
-                match existing_folder(folders, name, category) {
+                match existing_folder(folders, name, category, &brands) {
                     Some(found) => Destination::Existing {
                         name: path_of(&found.id).unwrap_or(found.name),
                         id: found.id,
@@ -1994,7 +2006,8 @@ mod tests {
     fn existing_folders_are_matched_by_meaning() {
         let f = thierry_folders();
         let pick = |c: Category| {
-            existing_folder(&f, c.folder_name().unwrap_or(""), Some(c)).map(|x| x.name)
+            existing_folder(&f, c.folder_name().unwrap_or(""), Some(c), &HashSet::new())
+                .map(|x| x.name)
         };
         assert_eq!(pick(Category::Insurance).as_deref(), Some("02 Assurances"));
         assert_eq!(
@@ -2015,6 +2028,37 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_named_after_a_sender_is_not_the_home_of_its_category() {
+        let mut big = folder("Fz", "Zorglubsoft achat", None);
+        big.total = 500;
+        let folders = vec![
+            folder("Fa", "Achats & Garanties", None),
+            folder("Fr", "Autres achats & tickets", None),
+            big,
+        ];
+        let messages = vec![
+            mail(
+                "1",
+                "Fz",
+                "store@zorglubsoft.com",
+                "Votre achat",
+                "2026-10-01",
+            ),
+            mail(
+                "2",
+                "inbox",
+                "colis@ups.com",
+                "Votre colis arrive",
+                "2026-11-01",
+            ),
+        ];
+        let plan = analyse(&messages, &folders, &[], TODAY);
+        let home = dest(&plan, "@ups.com");
+        assert!(home.is_some());
+        assert_ne!(home.as_deref(), Some("Zorglubsoft achat"));
+    }
+
+    #[test]
     fn a_brand_folder_is_not_the_home_of_its_category() {
         let mut f = thierry_folders();
         let mut brand = |id: &str, name: &str, parent: &str, total: u64| {
@@ -2028,7 +2072,8 @@ mod tests {
         brand("F01a", "Keolis - RH et administratif", "F01", 50);
         brand("F06b", "Autres achats & tickets", "F06", 1);
         let pick = |c: Category| {
-            existing_folder(&f, c.folder_name().unwrap_or(""), Some(c)).map(|x| x.name)
+            existing_folder(&f, c.folder_name().unwrap_or(""), Some(c), &HashSet::new())
+                .map(|x| x.name)
         };
         // The "rest of the purchases" folder is a fine home for them.
         assert_eq!(
@@ -2284,7 +2329,8 @@ mod tests {
         add("F04a", "Attestations fiscales");
         add("F05a", "Wikipower - achat groupé énergie");
         let pick = |c: Category| {
-            existing_folder(&f, c.folder_name().unwrap_or(""), Some(c)).map(|x| x.name)
+            existing_folder(&f, c.folder_name().unwrap_or(""), Some(c), &HashSet::new())
+                .map(|x| x.name)
         };
         assert_eq!(pick(Category::Games).as_deref(), Some("07 Jeux & Loisirs"));
         assert_eq!(
