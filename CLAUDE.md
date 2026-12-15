@@ -5,7 +5,7 @@ Projet personnel de Thierry. Le profil global `~/.claude/CLAUDE.md` s'applique ;
 ## Identité et accès
 
 - Contexte DevContext **`perso`** : toute commande sortante part de PowerShell, préfixée par `work perso -NoCd &&`.
-- GitHub : dépôt `thierryvm/TriMail`, **privé**.
+- GitHub : dépôt `thierryvm/TriMail`, **public**.
 - Microsoft Graph, compte Microsoft personnel (Hotmail / Outlook.com). Application publique (pas de client secret).
 
 ## Interdits absolus
