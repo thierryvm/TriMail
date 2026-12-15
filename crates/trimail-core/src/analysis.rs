@@ -937,6 +937,16 @@ fn guess(addresses: &[String], subjects: &[&str], mostly_other: bool) -> (Catego
     )
 }
 
+/// Words a category folder's name starts with: a hint of any category
+/// (`Achats & Garanties`) or a word for "the rest" (`Autres achats`).
+fn opens_category_name(word: &str) -> bool {
+    const REST: [&str; 4] = ["autres", "autre", "divers", "other"];
+    REST.contains(&word)
+        || Category::ALL
+            .iter()
+            .any(|c| c.folder_hints().contains(&word))
+}
+
 /// Finds one of Thierry's folders for `name`: first the same name (numbers
 /// ignored), then, for a category, the folder whose name holds the most
 /// hints of that category and no more of another.
@@ -957,6 +967,11 @@ fn existing_folder(
     let mut best: Option<(&MailFolder, usize)> = None;
     for folder in folders.iter().filter(|f| f.well_known.is_none()) {
         let w = words(&folder.name);
+        // "MediaMarkt - achats et tickets" is MediaMarkt's folder, not the
+        // home of every purchase: a name led by a brand is not a category.
+        if !w.first().is_some_and(|first| opens_category_name(first)) {
+            continue;
+        }
         let score = w.iter().filter(|w| hints.contains(&w.as_str())).count();
         if score == 0 {
             continue;
@@ -1650,6 +1665,31 @@ mod tests {
             Some("09 Newsletters & Abonnements")
         );
         assert_eq!(pick(Category::Bank), None);
+        assert_eq!(pick(Category::Bills), None);
+        assert_eq!(pick(Category::Admin), None);
+    }
+
+    #[test]
+    fn a_brand_folder_is_not_the_home_of_its_category() {
+        let mut f = thierry_folders();
+        let mut brand = |id: &str, name: &str, parent: &str, total: u64| {
+            let mut x = folder(id, name, None);
+            x.parent_id = Some(parent.to_owned());
+            x.total = total;
+            f.push(x);
+        };
+        brand("F06a", "MediaMarkt - achats et tickets", "F06", 50);
+        brand("F05a", "Wikipower - achat groupé énergie", "F05", 50);
+        brand("F01a", "Keolis - RH et administratif", "F01", 50);
+        brand("F06b", "Autres achats & tickets", "F06", 1);
+        let pick = |c: Category| {
+            existing_folder(&f, c.folder_name().unwrap_or(""), Some(c)).map(|x| x.name)
+        };
+        // The "rest of the purchases" folder is a fine home for them.
+        assert_eq!(
+            pick(Category::Orders).as_deref(),
+            Some("Autres achats & tickets")
+        );
         assert_eq!(pick(Category::Bills), None);
         assert_eq!(pick(Category::Admin), None);
     }

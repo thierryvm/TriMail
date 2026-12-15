@@ -1048,7 +1048,12 @@ impl Service {
         let groups: std::collections::HashMap<&str, &analysis::SenderGroup> = plan
             .groups
             .iter()
-            .map(|g| (g.address.as_str(), g))
+            .flat_map(|g| {
+                // A domain group (`@apple.com`) holds many addresses.
+                std::iter::once(g.address.as_str())
+                    .chain(g.addresses.iter().map(String::as_str))
+                    .map(move |a| (a, g))
+            })
             .collect();
         let mut out = String::from("\u{feff}");
         out.push_str(
