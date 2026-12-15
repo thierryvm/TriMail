@@ -224,6 +224,8 @@ impl Category {
                 "chr",
                 "chuliege",
                 "inami.fgov.be",
+                "basic-fit",
+                "jimsfitness",
             ],
             Self::Bills => &[
                 "proximus",
@@ -880,7 +882,9 @@ struct Topic {
 
 /// School: teachers write to parents, and those mail belong with the
 /// school, not loose in the inbox. Security: codes and sign-in alerts.
-const TOPICS: [Topic; 2] = [
+/// Training: online courses and tutorials. Meal vouchers: the card a
+/// Belgian employer pays them on, whoever issues it.
+const TOPICS: [Topic; 4] = [
     Topic {
         subject_words: &[
             "devoir",
@@ -946,8 +950,46 @@ const TOPICS: [Topic; 2] = [
             "passkey",
             "ssh",
             "access token",
+            "oauth",
+            "added to your account",
+            "verify your email",
+            "verifiez votre adresse",
+            "two-factor",
+            "double authentification",
         ],
         folder_words: &["securite", "security"],
+        people_too: false,
+    },
+    Topic {
+        subject_words: &[
+            " formation",
+            "mooc",
+            "tuto",
+            "module gratuit",
+            "chapitre gratuit",
+            "cours en ligne",
+            "e-learning",
+            "webinaire",
+            "webinar",
+            "masterclass",
+        ],
+        folder_words: &["formation", "formations", "training", "apprentissage"],
+        people_too: false,
+    },
+    Topic {
+        subject_words: &[
+            "sodexo",
+            "pluxee",
+            "edenred",
+            "monizze",
+            "cheques-repas",
+            "cheque-repas",
+            "cheques repas",
+            "eco pass",
+            "eco-cheque",
+            "ticket restaurant",
+        ],
+        folder_words: &["repas", "edenred", "pluxee", "sodexo", "monizze"],
         people_too: false,
     },
 ];
@@ -963,7 +1005,8 @@ fn topic_folder(
     if subjects.is_empty() {
         return None;
     }
-    let folded: Vec<String> = subjects.iter().map(|s| fold(s)).collect();
+    // Padded, so a word with a leading space also matches at the start.
+    let folded: Vec<String> = subjects.iter().map(|s| format!(" {}", fold(s))).collect();
     TOPICS
         .iter()
         .filter(|t| !people || t.people_too)
@@ -2052,6 +2095,57 @@ mod tests {
         f.push(folder("F11f", "Famille & correspondance", None));
         f.push(folder("F06m", "Boutique Exemple", None));
         f
+    }
+
+    #[test]
+    fn courses_and_meal_vouchers_find_their_folders() {
+        let mut folders = home_folders();
+        folders.push(folder("F10a", "Autres formations & cours en ligne", None));
+        folders.push(folder("F01e", "Edenred - chèques-repas", None));
+        let messages = vec![
+            mail(
+                "1",
+                "inbox",
+                "info@cours-zorglub.fr",
+                "Merci d'avoir choisi ce tuto !",
+                "2026-11-01",
+            ),
+            mail(
+                "2",
+                "inbox",
+                "info@cours-zorglub.fr",
+                "Votre formation Python",
+                "2026-11-02",
+            ),
+            mail(
+                "3",
+                "inbox",
+                "carte@titres-zorglub.be",
+                "Sodexo Card : vos e-Eco Pass",
+                "2026-11-03",
+            ),
+            mail(
+                "4",
+                "inbox",
+                "compte@coffre-zorglub.com",
+                "Informations concernant votre compte",
+                "2026-11-04",
+            ),
+        ];
+        let plan = analyse(&messages, &folders, &[], TODAY);
+        assert_eq!(
+            dest(&plan, "@cours-zorglub.fr").as_deref(),
+            Some("Autres formations & cours en ligne")
+        );
+        assert_eq!(
+            dest(&plan, "@titres-zorglub.be").as_deref(),
+            Some("Edenred - chèques-repas")
+        );
+        // "Informations" holds "formation" but is no course.
+        assert_ne!(
+            dest(&plan, "@coffre-zorglub.com").as_deref(),
+            Some("Autres formations & cours en ligne")
+        );
     }
 
     #[test]

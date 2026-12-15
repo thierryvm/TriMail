@@ -102,3 +102,11 @@ Entre l'étape 3 et l'étape 4, dans cet ordre :
 « À jeter » propose aussi les vieux avis de non-remise (mailer-daemon,
 postmaster). Chaque avis est jugé sur son propre expéditeur, pour ne jamais
 entraîner tout un groupe.
+
+### Complément : formations, chèques-repas et sécurité élargie
+
+- Deux thèmes s'ajoutent : **formations** (tuto, MOOC, « formation », webinaire…) et **chèques-repas** (Sodexo/Pluxee, Edenred, Monizze, éco-chèques). Comme les autres thèmes, ils n'envoient un mail que dans un dossier que Thierry a déjà créé, et seulement si la majorité des objets du groupe en parlent.
+- Les mots sont cherchés en début de mot : « Informations sur votre compte » n'est pas une formation.
+- La sécurité reconnaît aussi OAuth, la double authentification et la vérification d'adresse.
+- Les salles de sport (Basic-Fit…) rejoignent la santé.
+- Rejeu sur la vraie boîte : 59,3 % d'accord avec l'analyse de Claude, 62,0 % après ce changement.
