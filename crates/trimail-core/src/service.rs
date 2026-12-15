@@ -15,7 +15,7 @@ use crate::auth::{self, AuthError};
 use crate::backup::{self, BackupProgress, BackupReport};
 use crate::cache::{CacheError, MailCache};
 use crate::folders::{self, FolderError, MailFolder};
-use crate::graph_actions::{GraphActions, MessageText};
+use crate::graph_actions::{GraphActions, MailView, MessageText};
 use crate::queue::{self, Action, Stop, Undone};
 use crate::secret::Secret;
 use crate::sqlite_cache::{self, SqliteCache};
@@ -1025,6 +1025,28 @@ impl Service {
         let policy = RetryPolicy::default();
         throttle::run_with_retry(&policy, &TokioSleeper, throttle::clock_jitter, || {
             reader.read_text(message_id)
+        })
+        .await
+        .map_err(|_| ServiceError::Unavailable)
+    }
+
+    /// Fetches one message with its layout, cleaned for the reader
+    /// (ADR 0015). Reading does not mark it as read.
+    ///
+    /// # Errors
+    ///
+    /// When the account is unknown, signed out, or Graph does not answer.
+    pub async fn read_mail(
+        &self,
+        account_id: &str,
+        message_id: &str,
+    ) -> Result<MailView, ServiceError> {
+        let account = self.account(account_id)?;
+        let token = self.access_token(&account).await?;
+        let reader = GraphActions::new(auth::http_client()?, token);
+        let policy = RetryPolicy::default();
+        throttle::run_with_retry(&policy, &TokioSleeper, throttle::clock_jitter, || {
+            reader.read_mail(message_id)
         })
         .await
         .map_err(|_| ServiceError::Unavailable)

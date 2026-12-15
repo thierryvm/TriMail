@@ -125,6 +125,19 @@ export type MessageText = {
   body: string;
 };
 
+export type MailView = {
+  subject: string;
+  from: string;
+  from_name: string;
+  to: string[];
+  cc: string[];
+  received: string;
+  html: string;
+  blocked: { images: number; links: number };
+  web_link: string | null;
+  attachments: { name: string; size: number }[];
+};
+
 export type BackupInfo = {
   account: string;
   at: number;
@@ -154,6 +167,8 @@ export const api = {
   folders: (account: string) => invoke<FolderOption[]>("folders", { account }),
   messages: (account: string, group: string) => invoke<MessageRow[]>("messages", { account, group }),
   openMessage: (account: string, id: string) => invoke<MessageText>("open_message", { account, id }),
+  readMail: (account: string, id: string) => invoke<MailView>("read_mail", { account, id }),
+  openInOutlook: (url: string) => invoke<void>("open_in_outlook", { url }),
   exportReport: (account: string) => invoke<string>("export_report", { account }),
   history: () => invoke<Batch[]>("history"),
   undo: (account: string, at: number) => invoke<Applied>("undo", { account, at }),
@@ -191,6 +206,18 @@ export function when(unixSeconds: number): string {
     dateStyle: "long",
     timeStyle: "short",
   });
+}
+
+export function dateTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "" : d.toLocaleString("fr-BE", { dateStyle: "full", timeStyle: "short" });
+}
+
+export function size(bytes: number): string {
+  if (bytes < 1024) return `${bytes} o`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} Ko`;
+  return `${(bytes / 1024 / 1024).toFixed(1).replace(".", ",")} Mo`;
 }
 
 export function day(iso: string | null | undefined): string {

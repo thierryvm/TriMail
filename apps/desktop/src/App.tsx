@@ -447,6 +447,7 @@ export default function App() {
           )}
           {page === "quarantine" && (
             <QuarantineScreen
+              account={account}
               rows={quarantine}
               hasBackup={hasBackup}
               onLoad={loadQuarantine}
