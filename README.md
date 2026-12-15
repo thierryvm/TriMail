@@ -18,10 +18,9 @@
   <a href="SECURITY.md">Sécurité et vie privée</a>
 </p>
 
-<p align="center">
-  <a href="https://github.com/thierryvm/TriMail/raw/main/docs/video/trimail-presentation.mp4"><img src="docs/video/trimail-presentation.gif" alt="TriMail en action : il analyse la boîte, propose un plan, apprend des corrections et range d'un clic" width="720"></a><br>
-  <sub>▶ <a href="https://github.com/thierryvm/TriMail/raw/main/docs/video/trimail-presentation.mp4">Télécharger la vidéo complète avec le son (46 s, MP4)</a> · musique et bruitages originaux</sub>
-</p>
+https://github.com/user-attachments/assets/b48016af-d3b2-4892-ac6b-5d69e0cd8814
+
+<p align="center"><sub>▶ La présentation en 46 secondes, avec le son (musique et bruitages originaux). <a href="https://github.com/thierryvm/TriMail/raw/main/docs/video/trimail-presentation.mp4">Télécharger en 1080p</a></sub></p>
 
 ![L'écran « À ranger » : chaque expéditeur, où TriMail propose de le ranger, et pourquoi](docs/captures/sort.png)
 
